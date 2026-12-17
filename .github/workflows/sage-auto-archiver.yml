@@ -31,9 +31,10 @@ on:
         default: "3"
         type: string
 
-# Prevent overlapping cron runs so zero duplicate uploads can happen!
+# CRITICAL: Shared global lock with sage-uploader.yml so cron & manual runs NEVER
+# connect with TG_STRING_SESSION from two GitHub IPs at the same time!
 concurrency:
-  group: sage-auto-archiver
+  group: sage-tg-session-global
   cancel-in-progress: false
 
 jobs:
@@ -61,33 +62,22 @@ jobs:
           path: /tmp/sage-venv
           key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v4
 
-      - name: Install & Verify MTProto Dependencies (Cached)
+      - name: Install MTProto Dependencies (Cached)
         run: |
-          NEED_INSTALL=0
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
-            NEED_INSTALL=1
-          elif ! /tmp/sage-venv/bin/python -c "import cryptg, uvloop, aiohttp, cryptography, telethon.crypto.aes as a; assert getattr(a, 'cryptg', None) is not None" 2>/dev/null; then
-            echo "Cached venv missing cryptg/uvloop C-extensions; rebuilding cleanly..."
-            rm -rf /tmp/sage-venv
-            NEED_INSTALL=1
-          fi
-
-          if [ "$NEED_INSTALL" -eq 1 ]; then
             python -m venv /tmp/sage-venv
             /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q \
-              telethon cryptg aiohttp cryptography uvloop
+              telethon cryptg aiohttp cryptography
           else
             echo "MTProto Turbo venv restored from cache (~2s)!"
           fi
-
-          /tmp/sage-venv/bin/python -c "import cryptg, telethon, telethon.crypto.aes as a; assert getattr(a, 'cryptg', None) is not None, 'cryptg not active'; print(f'Verified Telethon {telethon.__version__} + cryptg C-AES active ✓')"
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
       - name: Run Auto-Archiver + Live DVR Lock
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
-          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+          TG_STRING_SESSION: ${{ secrets.TG_ARCHIVER_STRING_SESSION || secrets.TG_STRING_SESSION }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHUNK_CHANNEL_ID: ${{ secrets.CHUNK_CHANNEL_ID }}
           FULL_VIDEO_CHANNEL_ID: ${{ secrets.FULL_VIDEO_CHANNEL_ID }}
