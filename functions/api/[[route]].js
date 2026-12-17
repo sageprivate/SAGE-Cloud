@@ -1,7 +1,19 @@
-import { CORS_HEADERS, ensureSchema, isAuthorized, jsonRes } from "../_lib/db.js";
+import {
+  CORS_HEADERS,
+  buildExtKey,
+  ensureSchema,
+  jsonRes,
+  randomHex,
+  sha256Hex,
+  timingSafeEqual,
+  verifyAuth,
+} from "../_lib/db.js";
+
+const LOCK_TTL_MS = 35 * 60 * 1000; // 35 min upload lease
 
 export async function onRequest(context) {
   const { request, env, params } = context;
+  const waitUntil = typeof context.waitUntil === "function" ? context.waitUntil.bind(context) : null;
 
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -12,21 +24,25 @@ export async function onRequest(context) {
   }
 
   await ensureSchema(env.DB);
-  const pathParts = params.route || [];
+  const pathParts = Array.isArray(params.route) ? params.route : [params.route].filter(Boolean);
   const route = pathParts.join("/");
   const url = new URL(request.url);
+  const origin = url.origin;
 
+  // --- AUTH: LOGIN / LOGOUT / ME ---
   if (route === "login" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
     const key = String(body.key || "").trim();
     const expected = String(env.SAGE_ADMIN_KEY || "").trim();
-    if (!expected || key !== expected) {
+    if (!expected || !timingSafeEqual(key, expected)) {
       return jsonRes({ ok: false, error: "Invalid Admin Key" }, 401);
     }
     return jsonRes(
       { ok: true },
       200,
-      { "Set-Cookie": `sage_admin_key=${encodeURIComponent(key)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000` }
+      {
+        "Set-Cookie": `sage_admin_key=${encodeURIComponent(key)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=2592000`,
+      }
     );
   }
 
@@ -39,39 +55,176 @@ export async function onRequest(context) {
   }
 
   if (route === "me" && request.method === "GET") {
-    const auth = isAuthorized(request, env);
+    const auth = await verifyAuth(request, env, waitUntil);
+    const repo = String(env.GITHUB_REPO || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
     return jsonRes({
       ok: true,
-      authenticated: auth,
-      githubReady: Boolean(env.GITHUB_PAT && env.GITHUB_REPO),
-      repo: auth ? (env.GITHUB_REPO || "") : "",
+      authenticated: auth.ok,
+      isAdmin: auth.isAdmin,
+      actor: auth.ok ? auth.actor : "",
+      githubReady: Boolean(env.GITHUB_PAT && repo),
+      repo: auth.isAdmin ? repo : "",
     });
   }
 
-  if (!isAuthorized(request, env)) {
-    return jsonRes({ ok: false, error: "Unauthorized" }, 401);
+  // --- ALL ROUTES BELOW REQUIRE AUTH (ADMIN KEY OR GENERATED sgk_ API KEY) ---
+  const auth = await verifyAuth(request, env, waitUntil);
+  if (!auth.ok) {
+    return jsonRes({ ok: false, error: "Unauthorized — valid SAGE_ADMIN_KEY or API key required." }, 401);
   }
 
+  // =========================================================================
+  // ADMIN-ONLY: API KEY GENERATOR & REVOCATION (/api/keys)
+  // =========================================================================
+  if (route === "keys" && request.method === "GET") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const res = await env.DB.prepare(
+      `SELECT id, label, key_prefix, scopes, active, last_used_at, created_at
+       FROM api_keys ORDER BY created_at DESC LIMIT 50`
+    ).all();
+    return jsonRes({ ok: true, keys: res.results || [] });
+  }
+
+  if (route === "keys" && request.method === "POST") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const body = await request.json().catch(() => ({}));
+    const label = String(body.label || "External App").trim().slice(0, 60) || "External App";
+    const scopes = String(body.scopes || "upload,read").trim().slice(0, 60) || "upload,read";
+    const id = `key_${randomHex(6)}`;
+    const rawKey = `sgk_${randomHex(24)}`;
+    const keyHash = await sha256Hex(rawKey);
+    const keyPrefix = `${rawKey.slice(0, 12)}...${rawKey.slice(-4)}`;
+    const now = Date.now();
+
+    await env.DB.prepare(
+      `INSERT INTO api_keys (id, label, key_hash, key_prefix, scopes, active, created_at)
+       VALUES (?, ?, ?, ?, ?, 1, ?)`
+    ).bind(id, label, keyHash, keyPrefix, scopes, now).run();
+
+    return jsonRes({
+      ok: true,
+      id,
+      label,
+      scopes,
+      key_prefix: keyPrefix,
+      api_key: rawKey, // Shown ONCE to admin!
+      created_at: now,
+    });
+  }
+
+  if (pathParts[0] === "keys" && pathParts[1] && request.method === "DELETE") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const id = pathParts[1];
+    await env.DB.prepare(`DELETE FROM api_keys WHERE id = ?`).bind(id).run();
+    return jsonRes({ ok: true, revoked: id });
+  }
+
+  // =========================================================================
+  // ZERO-DUPLICATE CHECK (/api/check-hash?hash=...&ext_key=...)
+  // =========================================================================
   if (route === "check-hash" && request.method === "GET") {
     const hash = (url.searchParams.get("hash") || "").trim();
-    if (!hash) return jsonRes({ ok: true, exists: false });
-    const row = await env.DB.prepare(
-      `SELECT id, title, file_size, total_chunks FROM videos WHERE sha256 = ? AND total_chunks > 0 LIMIT 1`
-    ).bind(hash).first();
-    return jsonRes({ ok: true, exists: Boolean(row), video: row || null });
+    const extKey = (url.searchParams.get("ext_key") || "").trim();
+    let row = null;
+
+    if (extKey) {
+      row = await env.DB.prepare(
+        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, ext_key
+         FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
+      ).bind(extKey).first();
+    }
+    if (!row && hash) {
+      row = await env.DB.prepare(
+        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, ext_key
+         FROM videos WHERE sha256 = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
+      ).bind(hash).first();
+    }
+    return jsonRes({
+      ok: true,
+      exists: Boolean(row),
+      video: row || null,
+      urls: row
+        ? { stream: `${origin}/v/${row.id}.mp4`, download: `${origin}/v/${row.id}.mp4?dl=1` }
+        : null,
+    });
   }
 
+  // =========================================================================
+  // ATOMIC UPLOAD LOCKS (/api/lock/acquire & /api/lock/release)
+  // =========================================================================
+  if (route === "lock/acquire" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const lockKey = String(body.lock_key || "").trim().slice(0, 160);
+    const title = String(body.title || "").trim().slice(0, 140);
+    if (!lockKey) return jsonRes({ ok: false, error: "Missing lock_key" }, 400);
+
+    const now = Date.now();
+    // Clean expired locks opportunistically
+    await env.DB.prepare(`DELETE FROM upload_locks WHERE expires_at < ?`).bind(now).run().catch(() => {});
+
+    // 1. Check if already uploaded in videos table!
+    const existing = await env.DB.prepare(
+      `SELECT id, title, file_size, duration, total_chunks, full_msg_id
+       FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
+    ).bind(lockKey).first();
+    if (existing) {
+      return jsonRes({
+        ok: true,
+        acquired: false,
+        alreadyUploaded: true,
+        video: existing,
+        urls: { stream: `${origin}/v/${existing.id}.mp4`, download: `${origin}/v/${existing.id}.mp4?dl=1` },
+      });
+    }
+
+    // 2. Check if another job is currently uploading this exact key!
+    const activeLock = await env.DB.prepare(
+      `SELECT lock_key, title, actor, expires_at FROM upload_locks WHERE lock_key = ? AND expires_at > ? LIMIT 1`
+    ).bind(lockKey, now).first();
+    if (activeLock) {
+      return jsonRes({
+        ok: true,
+        acquired: false,
+        inProgress: true,
+        lock: activeLock,
+      });
+    }
+
+    // 3. Acquire 35-minute lease
+    const expiresAt = now + LOCK_TTL_MS;
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).bind(lockKey, title, auth.actor, expiresAt, now).run();
+
+    return jsonRes({ ok: true, acquired: true, lock_key: lockKey, expires_at: expiresAt });
+  }
+
+  if (route === "lock/release" && request.method === "POST") {
+    const body = await request.json().catch(() => ({}));
+    const lockKey = String(body.lock_key || "").trim().slice(0, 160);
+    if (lockKey) {
+      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(lockKey).run().catch(() => {});
+    }
+    return jsonRes({ ok: true, released: lockKey });
+  }
+
+  // =========================================================================
+  // REGISTER UPLOADED VIDEO + CHUNKS (/api/register)
+  // =========================================================================
   if (route === "register" && request.method === "POST") {
     const body = await request.json().catch(() => null);
     if (!body || !body.id || !body.title) {
       return jsonRes({ ok: false, error: "Missing id or title" }, 400);
     }
     const chunks = Array.isArray(body.chunks) ? body.chunks : [];
+    const extKey = buildExtKey(body.batch_id, body.video_id, body.ext_key);
+
     const stmts = [
       env.DB.prepare(
         `INSERT OR REPLACE INTO videos
-         (id, title, file_size, duration, width, height, sha256, mode, total_chunks, full_msg_id, full_channel_id, source_tag, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, title, file_size, duration, width, height, sha256, mode, total_chunks, full_msg_id, full_channel_id, source_tag, ext_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
         String(body.id),
         String(body.title),
@@ -85,6 +238,7 @@ export async function onRequest(context) {
         body.full_msg_id ? Number(body.full_msg_id) : null,
         body.full_channel_id ? String(body.full_channel_id) : null,
         String(body.source_tag || "sage-cloud"),
+        extKey || null,
         Date.now()
       ),
     ];
@@ -106,28 +260,35 @@ export async function onRequest(context) {
       );
     }
 
+    if (extKey) {
+      stmts.push(env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(extKey));
+    }
+
     for (let i = 0; i < stmts.length; i += 40) {
       await env.DB.batch(stmts.slice(i, i + 40));
     }
 
-    const origin = url.origin;
     return jsonRes({
       ok: true,
       id: body.id,
+      ext_key: extKey || null,
       urls: chunks.length
         ? { stream: `${origin}/v/${body.id}.mp4`, download: `${origin}/v/${body.id}.mp4?dl=1` }
         : null,
     });
   }
 
+  // =========================================================================
+  // LIST / SEARCH VIDEOS (/api/videos)
+  // =========================================================================
   if (route === "videos" && request.method === "GET") {
     const q = (url.searchParams.get("q") || "").trim();
     const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 50)));
     let rows;
     if (q) {
       rows = await env.DB.prepare(
-        `SELECT * FROM videos WHERE title LIKE ? OR source_tag LIKE ? ORDER BY created_at DESC LIMIT ?`
-      ).bind(`%${q}%`, `%${q}%`, limit).all();
+        `SELECT * FROM videos WHERE title LIKE ? OR source_tag LIKE ? OR ext_key LIKE ? OR id LIKE ? ORDER BY created_at DESC LIMIT ?`
+      ).bind(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, limit).all();
     } else {
       rows = await env.DB.prepare(
         `SELECT * FROM videos ORDER BY created_at DESC LIMIT ?`
@@ -137,7 +298,6 @@ export async function onRequest(context) {
       `SELECT COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS total_bytes FROM videos`
     ).first();
 
-    const origin = url.origin;
     const items = (rows.results || []).map((v) => ({
       ...v,
       stream_url: v.total_chunks > 0 ? `${origin}/v/${v.id}.mp4` : null,
@@ -146,7 +306,11 @@ export async function onRequest(context) {
     return jsonRes({ ok: true, stats, videos: items });
   }
 
+  // =========================================================================
+  // DELETE VIDEO METADATA (Admin-Only)
+  // =========================================================================
   if (pathParts[0] === "videos" && pathParts[1] && request.method === "DELETE") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
     const id = pathParts[1];
     await env.DB.batch([
       env.DB.prepare(`DELETE FROM chunks WHERE video_id = ?`).bind(id),
@@ -155,6 +319,10 @@ export async function onRequest(context) {
     return jsonRes({ ok: true, deleted: id });
   }
 
+  // =========================================================================
+  // DISPATCH GITHUB ACTIONS MTPROTO UPLOAD (/api/dispatch)
+  // Works for Admin Dashboard AND external apps (MSM Study) using sgk_ API Key!
+  // =========================================================================
   if (route === "dispatch" && request.method === "POST") {
     const pat = (env.GITHUB_PAT || "").trim();
     const repo = (env.GITHUB_REPO || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
@@ -164,8 +332,56 @@ export async function onRequest(context) {
     }
 
     const body = await request.json().catch(() => ({}));
-    if (!body.source_url || !body.title) {
+    const sourceUrl = String(body.source_url || body.m3u8_url || body.url || "").trim();
+    const title = String(body.title || "").trim().slice(0, 140);
+    if (!sourceUrl || !title) {
       return jsonRes({ ok: false, error: "source_url aur title zaruri hain." }, 400);
+    }
+
+    const batchId = String(body.batch_id || body.batchId || "").trim();
+    const videoId = String(body.video_id || body.videoId || "").trim();
+    const extraIds = String(body.extra_ids || body.extraIds || "").trim();
+    const proxyBase = String(body.proxy_base || body.proxyBase || "").trim();
+    const msmCallbackUrl = String(body.msm_callback_url || body.msmCallbackUrl || "").trim();
+    const forceReupload = body.force === true;
+    const extKey = buildExtKey(batchId, videoId, body.ext_key);
+
+    // Zero-Duplicate Guard BEFORE triggering GitHub Actions!
+    if (extKey && !forceReupload) {
+      const now = Date.now();
+      const existing = await env.DB.prepare(
+        `SELECT id, title, file_size, total_chunks, full_msg_id FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
+      ).bind(extKey).first();
+      if (existing) {
+        return jsonRes({
+          ok: true,
+          queued: false,
+          skipped: true,
+          duplicate: true,
+          message: "Already uploaded in S.A.G.E Cloud (duplicate prevented).",
+          video: existing,
+          urls: { stream: `${origin}/v/${existing.id}.mp4`, download: `${origin}/v/${existing.id}.mp4?dl=1` },
+        });
+      }
+
+      const activeLock = await env.DB.prepare(
+        `SELECT lock_key, expires_at FROM upload_locks WHERE lock_key = ? AND expires_at > ? LIMIT 1`
+      ).bind(extKey, now).first();
+      if (activeLock) {
+        return jsonRes({
+          ok: true,
+          queued: false,
+          skipped: true,
+          inProgress: true,
+          message: "Upload already running on GitHub Actions (duplicate prevented).",
+          actionsUrl: `https://github.com/${repo}/actions/workflows/sage-uploader.yml`,
+        });
+      }
+
+      // Reserve lock immediately so double-clicks / overlapping crons cannot double-dispatch!
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
+      ).bind(extKey, title, auth.actor, now + LOCK_TTL_MS, now).run().catch(() => {});
     }
 
     const ghUrl = `https://api.github.com/repos/${repo}/actions/workflows/sage-uploader.yml/dispatches`;
@@ -180,13 +396,15 @@ export async function onRequest(context) {
       body: JSON.stringify({
         ref: branch,
         inputs: {
-          source_url: String(body.source_url).trim(),
-          title: String(body.title).trim(),
+          source_url: sourceUrl,
+          title,
           mode: String(body.mode || "dual"),
           quality: String(body.quality || "480p"),
-          video_id: String(body.video_id || ""),
-          batch_id: String(body.batch_id || ""),
-          msm_callback_url: String(body.msm_callback_url || ""),
+          video_id: videoId,
+          batch_id: batchId,
+          extra_ids: extraIds,
+          proxy_base: proxyBase,
+          msm_callback_url: msmCallbackUrl,
         },
       }),
     });
@@ -195,8 +413,14 @@ export async function onRequest(context) {
       return jsonRes({
         ok: true,
         queued: true,
+        ext_key: extKey || null,
         actionsUrl: `https://github.com/${repo}/actions/workflows/sage-uploader.yml`,
       });
+    }
+
+    // Dispatch failed -> release lock immediately
+    if (extKey) {
+      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(extKey).run().catch(() => {});
     }
     const errText = await ghRes.text();
     return jsonRes({ ok: false, error: `GitHub API (${ghRes.status}): ${errText}` }, ghRes.status);
