@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>S.A.G.E Cloud · MTProto Turbo Vault</title>
+  <style>
+    :root {
+      --bg: #000000;
+      --surface: rgba(20, 20, 22, 0.82);
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #ffffff;
+      --muted: #9ca3af;
+      --red: #E8000A;
+      --red-glow: rgba(232, 0, 10, 0.35);
+      --green: #10b981;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); min-height: 100vh; padding: 20px; }
+    .wrap { max-width: 1040px; margin: 0 auto; }
+    .glass {
+      background: var(--surface);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px;
+    }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 22px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.35rem; letter-spacing: 0.5px; }
+    .dot { width: 12px; height: 12px; border-radius: 50%; background: var(--red); box-shadow: 0 0 14px var(--red); }
+    .badge { font-size: 0.75rem; padding: 4px 10px; border-radius: 99px; border: 1px solid var(--border); color: var(--muted); }
+    .badge.ok { color: var(--green); border-color: rgba(16, 185, 129, 0.4); }
+    .btn {
+      background: var(--red); color: #fff; border: none; border-radius: 12px; padding: 11px 18px;
+      font-weight: 700; cursor: pointer; font-size: 0.92rem; transition: 0.18s ease;
+    }
+    .btn:hover { box-shadow: 0 0 20px var(--red-glow); transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
+    .btn-ghost { background: rgba(255,255,255,0.07); border: 1px solid var(--border); color: #fff; }
+    .btn-ghost:hover { background: rgba(255,255,255,0.14); box-shadow: none; }
+    .btn-sm { padding: 7px 12px; font-size: 0.8rem; border-radius: 9px; }
+    input, select {
+      width: 100%; background: rgba(255,255,255,0.05); border: 1px solid var(--border); color: #fff;
+      border-radius: 12px; padding: 11px 14px; font-size: 0.92rem; outline: none;
+    }
+    input:focus, select:focus { border-color: var(--red); }
+    select option { background: #111; color: #fff; }
+    label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+    @media (max-width: 720px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
+    .status { margin-top: 12px; padding: 11px 14px; border-radius: 12px; font-size: 0.86rem; display: none; }
+    .status.show { display: block; }
+    .status.ok { background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.4); color: #6ee7b7; }
+    .status.err { background: rgba(232,0,10,0.14); border: 1px solid rgba(232,0,10,0.45); color: #fca5a5; }
+    .vault-list { display: grid; gap: 12px; margin-top: 16px; }
+    .v-card {
+      display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
+      background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+    }
+    .v-title { font-weight: 700; font-size: 0.98rem; margin-bottom: 5px; }
+    .v-meta { font-size: 0.78rem; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .v-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .hidden { display: none !important; }
+    .modal {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.86); display: flex; align-items: center;
+      justify-content: center; padding: 16px; z-index: 99;
+    }
+    .modal-inner { width: 100%; max-width: 820px; }
+    video { width: 100%; border-radius: 12px; background: #000; max-height: 70vh; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand"><span class="dot"></span> S.A.G.E CLOUD</div>
+      <div style="display:flex;gap:10px;align-items:center;">
+        <span id="srv-badge" class="badge">Checking...</span>
+        <a id="actions-link" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">Actions Log ↗</a>
+        <button id="logout-btn" class="btn btn-ghost btn-sm hidden">Logout</button>
+      </div>
+    </header>
+
+    <!-- LOGIN CARD -->
+    <section id="login-card" class="glass" style="max-width:420px;margin:60px auto;">
+      <h2 style="margin-bottom:8px;">Admin Access</h2>
+      <p style="color:var(--muted);font-size:0.86rem;margin-bottom:16px;">Enter your <code>SAGE_ADMIN_KEY</code> to unlock MTProto Turbo Uploader & Vault.</p>
+      <form id="login-form">
+        <label>SAGE Admin Key</label>
+        <input id="login-key" type="password" placeholder="Enter secret admin key..." required />
+        <button class="btn" style="width:100%;margin-top:14px;" type="submit">Unlock Vault</button>
+      </form>
+      <div id="login-err" class="status err"></div>
+    </section>
+
+    <!-- MAIN DASHBOARD -->
+    <main id="dash" class="hidden">
+      <!-- UPLOAD DISPATCHER -->
+      <section class="glass" style="margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
+          <h3 style="font-size:1.05rem;">⚡ Launch MTProto Turbo Upload (0 MB Mobile Data)</h3>
+          <span class="badge ok">19 MB CF Stream + 2 GB Full TG</span>
+        </div>
+        <form id="upload-form">
+          <div class="grid-2" style="margin-bottom:12px;">
+            <div>
+              <label>Video / Lecture Title</label>
+              <input id="u-title" placeholder="e.g. Waves 10 - Standing Waves" required />
+            </div>
+            <div>
+              <label>Source URL (.m3u8 HLS ya Direct .mp4)</label>
+              <input id="u-url" placeholder="https://..." required />
+            </div>
+          </div>
+          <div class="grid-3" style="margin-bottom:14px;">
+            <div>
+              <label>Upload Mode</label>
+              <select id="u-mode">
+                <option value="dual">Dual (Cloudflare Stream + Full TG Video)</option>
+                <option value="chunks_only">Cloudflare 19 MB Stream Only</option>
+                <option value="full_only">Full 2-Hr Telegram Video Only</option>
+              </select>
+            </div>
+            <div>
+              <label>HLS Quality</label>
+              <select id="u-quality">
+                <option value="480p">480p (Fastest · ~250 MB)</option>
+                <option value="720p">720p (HD · ~600 MB)</option>
+                <option value="best">Best Available</option>
+              </select>
+            </div>
+            <div style="display:flex;align-items:flex-end;">
+              <button id="u-btn" class="btn" style="width:100%;" type="submit">Start Server Upload</button>
+            </div>
+          </div>
+        </form>
+        <div id="u-status" class="status"></div>
+      </section>
+
+      <!-- VIDEO VAULT -->
+      <section class="glass">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <h3 style="font-size:1.05rem;">📦 Video Vault</h3>
+            <div id="vault-stats" style="font-size:0.8rem;color:var(--muted);margin-top:3px;">Loading...</div>
+          </div>
+          <div style="display:flex;gap:8px;flex:1;max-width:360px;">
+            <input id="search-q" placeholder="Search title..." />
+            <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="vault-list" class="vault-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- INLINE PLAYER MODAL -->
+  <div id="player-modal" class="modal hidden">
+    <div class="glass modal-inner">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <strong id="player-title">Preview</strong>
+        <button id="close-player" class="btn btn-ghost btn-sm">Close ✕</button>
+      </div>
+      <video id="player-vid" controls playsinline></video>
+    </div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const fmtSize = (b) => {
+      const units = ["B", "KB", "MB", "GB"];
+      let n = Number(b || 0), i = 0;
+      while (n >= 1024 && i < 3) { n /= 1024; i++; }
+      return `${n.toFixed(i ? 2 : 0)} ${units[i]}`;
+    };
+    const fmtDur = (s) => {
+      s = Number(s || 0);
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+      const pad = (x) => String(x).padStart(2, "0");
+      return h ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
+    };
+
+    async function checkAuth() {
+      const r = await fetch("/api/me");
+      const d = await r.json();
+      if (d.authenticated) {
+        $("login-card").classList.add("hidden");
+        $("dash").classList.remove("hidden");
+        $("logout-btn").classList.remove("hidden");
+        $("srv-badge").textContent = d.githubReady ? "MTProto Ready ✓" : "Set GITHUB_PAT";
+        $("srv-badge").className = "badge " + (d.githubReady ? "ok" : "");
+        if (d.repo) {
+          $("actions-link").href = `https://github.com/${d.repo}/actions/workflows/sage-uploader.yml`;
+          $("actions-link").classList.remove("hidden");
+        }
+        loadVault();
+      } else {
+        $("login-card").classList.remove("hidden");
+        $("dash").classList.add("hidden");
+        $("srv-badge").textContent = "Locked";
+      }
+    }
+
+    $("login-form").onsubmit = async (e) => {
+      e.preventDefault();
+      $("login-err").className = "status err";
+      const r = await fetch("/api/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: $("login-key").value }),
+      });
+      const d = await r.json();
+      if (d.ok) {
+        $("login-key").value = "";
+        checkAuth();
+      } else {
+        $("login-err").textContent = d.error || "Invalid key";
+        $("login-err").classList.add("show");
+      }
+    };
+
+    $("logout-btn").onclick = async () => {
+      await fetch("/api/logout", { method: "POST" });
+      location.reload();
+    };
+
+    $("upload-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $("u-btn");
+      const st = $("u-status");
+      btn.disabled = true;
+      btn.textContent = "Dispatching...";
+      st.className = "status";
+      try {
+        const r = await fetch("/api/dispatch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: $("u-title").value.trim(),
+            source_url: $("u-url").value.trim(),
+            mode: $("u-mode").value,
+            quality: $("u-quality").value,
+          }),
+        });
+        const d = await r.json();
+        if (d.ok) {
+          st.className = "status ok show";
+          st.innerHTML = `Queued on GitHub Actions ✓ — Safe to close tab! <a href="${d.actionsUrl}" target="_blank" style="color:#fff;text-decoration:underline;margin-left:6px;">Open Live Log ↗</a>`;
+          $("u-title").value = "";
+          $("u-url").value = "";
+        } else {
+          st.className = "status err show";
+          st.textContent = d.error || "Dispatch failed";
+        }
+      } catch (err) {
+        st.className = "status err show";
+        st.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Start Server Upload";
+      }
+    };
+
+    async function loadVault() {
+      const q = encodeURIComponent($("search-q").value.trim());
+      const r = await fetch(`/api/videos?q=${q}`);
+      const d = await r.json();
+      if (!d.ok) return;
+      $("vault-stats").textContent = `${d.stats.count} videos · ${fmtSize(d.stats.total_bytes)} stored on Telegram`;
+      const list = $("vault-list");
+      if (!d.videos.length) {
+        list.innerHTML = `<div style="color:var(--muted);font-size:0.88rem;padding:18px 0;">Abhi koi video uploaded nahi hai.</div>`;
+        return;
+      }
+      list.innerHTML = "";
+      for (const v of d.videos) {
+        const el = document.createElement("div");
+        el.className = "v-card";
+        el.innerHTML = `
+          <div>
+            <div class="v-title">${v.title.replace(/</g, "&lt;")}</div>
+            <div class="v-meta">
+              <span>${fmtSize(v.file_size)}</span>
+              <span>${fmtDur(v.duration)}</span>
+              <span>Mode: ${v.mode}</span>
+              <span>Chunks: ${v.total_chunks}</span>
+              ${v.full_msg_id ? `<span>TG Full #${v.full_msg_id}</span>` : ""}
+            </div>
+          </div>
+          <div class="v-actions">
+            ${v.stream_url ? `<button class="btn btn-sm play-btn">Play</button>` : ""}
+            ${v.stream_url ? `<button class="btn btn-ghost btn-sm copy-s">Copy Stream</button>` : ""}
+            ${v.download_url ? `<button class="btn btn-ghost btn-sm copy-d">Copy DL</button>` : ""}
+            <button class="btn btn-ghost btn-sm del-btn" style="color:#fca5a5;">Delete</button>
+          </div>
+        `;
+        if (v.stream_url) {
+          el.querySelector(".play-btn").onclick = () => {
+            $("player-title").textContent = v.title;
+            $("player-vid").src = v.stream_url;
+            $("player-modal").classList.remove("hidden");
+            $("player-vid").play().catch(() => {});
+          };
+          el.querySelector(".copy-s").onclick = (ev) => {
+            navigator.clipboard.writeText(v.stream_url);
+            ev.target.textContent = "Copied ✓";
+            setTimeout(() => (ev.target.textContent = "Copy Stream"), 1200);
+          };
+          el.querySelector(".copy-d").onclick = (ev) => {
+            navigator.clipboard.writeText(v.download_url);
+            ev.target.textContent = "Copied ✓";
+            setTimeout(() => (ev.target.textContent = "Copy DL"), 1200);
+          };
+        }
+        el.querySelector(".del-btn").onclick = async () => {
+          if (!confirm(`Delete "${v.title}" from vault?`)) return;
+          await fetch(`/api/videos/${v.id}`, { method: "DELETE" });
+          loadVault();
+        };
+        list.appendChild(el);
+      }
+    }
+
+    $("close-player").onclick = () => {
+      $("player-vid").pause();
+      $("player-vid").src = "";
+      $("player-modal").classList.add("hidden");
+    };
+    $("refresh-btn").onclick = loadVault;
+    $("search-q").oninput = () => { clearTimeout(window._st); window._st = setTimeout(loadVault, 250); };
+
+    checkAuth();
+  </script>
+</body>
+</html>
