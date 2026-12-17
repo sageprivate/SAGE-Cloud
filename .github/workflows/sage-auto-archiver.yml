@@ -1,0 +1,91 @@
+name: S.A.G.E Cloud Auto-Archiver (Cron)
+
+on:
+  schedule:
+    # Every 25 min between 02:00-17:59 UTC (~7:30 AM - 11:20 PM IST)
+    - cron: "*/25 2-17 * * *"
+  workflow_dispatch:
+    inputs:
+      batch_ids:
+        description: "Optional override Batch IDs (comma-separated; blank = AUTO_BATCH_IDS secret)"
+        required: false
+        default: ""
+        type: string
+      mode:
+        description: "Upload Mode"
+        required: false
+        default: "dual"
+        type: choice
+        options:
+          - dual
+          - chunks_only
+          - full_only
+      quality:
+        description: "HLS Quality"
+        required: false
+        default: "480p"
+        type: string
+      max_per_run:
+        description: "Max ended lectures per run (anti-FloodWait)"
+        required: false
+        default: "3"
+        type: string
+
+# Prevent overlapping cron runs so zero duplicate uploads can happen!
+concurrency:
+  group: sage-auto-archiver
+  cancel-in-progress: false
+
+jobs:
+  auto-archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout Archiver Scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/
+
+      - name: Setup Python 3.11
+        id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Pre-Built MTProto Venv Cache
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sage-venv
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v3
+
+      - name: Install MTProto Dependencies (Cached)
+        run: |
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
+            python -m venv /tmp/sage-venv
+            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q \
+              telethon cryptg aiohttp cryptography
+          else
+            echo "MTProto Turbo venv restored from cache (~2s)!"
+          fi
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Run Auto-Archiver + Live DVR Lock
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHUNK_CHANNEL_ID: ${{ secrets.CHUNK_CHANNEL_ID }}
+          FULL_VIDEO_CHANNEL_ID: ${{ secrets.FULL_VIDEO_CHANNEL_ID }}
+          SAGE_CLOUD_URL: ${{ secrets.SAGE_CLOUD_URL }}
+          SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
+          MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
+          MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
+          AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
+          UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
+          TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
+          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '3' }}
+        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py

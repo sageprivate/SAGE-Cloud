@@ -35,6 +35,16 @@ on:
         required: false
         default: ""
         type: string
+      extra_ids:
+        description: "Optional comma-separated alternate IDs"
+        required: false
+        default: ""
+        type: string
+      proxy_base:
+        description: "Optional fallback media proxy URL"
+        required: false
+        default: ""
+        type: string
       msm_callback_url:
         description: "Optional MSM Study D1 Callback URL"
         required: false
@@ -51,7 +61,7 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Checkout Uploader Script
+      - name: Checkout Uploader Scripts
         uses: actions/checkout@v4
         with:
           sparse-checkout: |
@@ -68,7 +78,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/sage-venv
-          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v2
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v3
 
       - name: Install MTProto Turbo Dependencies (Cached)
         run: |
@@ -98,5 +108,7 @@ jobs:
           TARGET_QUALITY: ${{ github.event.inputs.quality }}
           EXT_VIDEO_ID: ${{ github.event.inputs.video_id }}
           EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
+          EXTRA_IDS: ${{ github.event.inputs.extra_ids }}
+          PROXY_BASE: ${{ github.event.inputs.proxy_base }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py
