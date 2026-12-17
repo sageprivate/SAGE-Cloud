@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — Automatic Scheduled Lecture Archiver + Live DVR Lock (v1.1)
+S.A.G.E Cloud — Automatic Scheduled Lecture Archiver + Live DVR Lock (v1.2)
 - Calls MSM Study GET /g/archiver-scan?batches=... (with X-MSM-Relay-Key)
 - Live classes -> auto DVR Capture Lock in MSM Study D1
-- Ended classes -> sequential archive (Bot API Direct HTTPS for 19 MB chunks + Initialized MTProto for Full 2-Hr TG video)
-- Skips opening TG_STRING_SESSION completely when UPLOAD_MODE == chunks_only!
+- Ended classes -> sequential archive (3x Bot HTTPS for 19 MB chunks + Initialized MTProto for Full 2-Hr TG video)
+- Resilient Dual Mode: even if TG_STRING_SESSION ever expires, Bot chunks & MSM Study D1 backups STILL succeed!
+- Public-Repo Safe Logs: never prints raw domain URLs, batch IDs, or video links in public Actions logs.
 """
 
 import asyncio
@@ -55,7 +56,7 @@ async def main():
         log("[Auto-Archiver] AUTO_BATCH_IDS secret is empty. Add comma-separated batch IDs to enable auto-archiving.")
         return
 
-    log(f"[Auto-Archiver] Scanning {len(batch_ids)} batch(es) on {msm_origin} (max {max_per_run}/run, mode={mode}, quality={quality})...")
+    log(f"[Auto-Archiver] Scanning {len(batch_ids)} configured batch(es) (max {max_per_run}/run, mode={mode}, quality={quality})...")
 
     connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as http:
@@ -67,9 +68,8 @@ async def main():
             headers={"X-MSM-Relay-Key": msm_relay_key, "Accept": "application/json"},
             timeout=aiohttp.ClientTimeout(total=45),
         ) as resp:
-            raw_txt = await resp.text()
             if resp.status >= 400:
-                raise RuntimeError(f"MSM Study /g/archiver-scan failed (HTTP {resp.status}): {raw_txt[:220]}")
+                raise RuntimeError(f"MSM Study archiver scan failed (HTTP {resp.status})")
             scan = await resp.json(content_type=None)
 
         live_locked = scan.get("liveLocked") or []
@@ -79,19 +79,29 @@ async def main():
 
         log(f"[Scan Result] Live DVR-Locked: {len(live_locked)} | Already in D1: {already_backed} | Pending Archive: {len(pending)}")
         for lv in live_locked:
-            log(f"  [LIVE LOCKED ✓] {lv.get('title')} ({lv.get('batchId')}:{lv.get('videoId')})")
+            log(f"  [LIVE LOCKED ✓] {lv.get('title')}")
 
         if not pending:
             log(f"[Auto-Archiver] Nothing to upload right now. Exiting cleanly in {time.time() - t0:.1f}s!")
             return
 
-        needs_mtproto = mode in ("dual", "full_only")
+        effective_mode = mode
         client = None
         pool = None
-        if needs_mtproto:
-            client = await connect_mtproto_client(api_id, api_hash, string_session)
-            pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
-            await pool.start()
+        if mode in ("dual", "full_only"):
+            try:
+                if not (api_id and api_hash and string_session):
+                    raise RuntimeError("TG_STRING_SESSION not set")
+                client = await connect_mtproto_client(api_id, api_hash, string_session)
+                pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+                await pool.start()
+            except Exception as mt_err:
+                if mode == "full_only":
+                    raise
+                log(f"[Warn] MTProto unavailable ({mt_err}) — continuing in resilient chunks_only mode so Web Stream + MSM D1 backups still succeed!")
+                effective_mode = "chunks_only"
+                client = None
+                pool = None
 
         results = []
         try:
@@ -123,7 +133,7 @@ async def main():
                             "msm_relay_key": msm_relay_key,
                             "source_url": src_url,
                             "title": title,
-                            "mode": mode,
+                            "mode": effective_mode,
                             "quality": quality,
                             "batch_id": b_id,
                             "video_id": v_id,
@@ -139,7 +149,7 @@ async def main():
                     results.append({"title": title, **res})
                 except Exception as err:
                     log(f"[ERROR] Failed archiving '{title}': {err}")
-                    results.append({"title": title, "status": "failed", "error": str(err)[:180]})
+                    results.append({"title": title, "status": "failed", "error": str(err)[:160]})
 
                 if i + 1 < len(batch_slice):
                     log("[Cooldown] Sleeping 15s before next lecture (anti-FloodWait)...")
@@ -155,7 +165,7 @@ async def main():
             f"## 🤖 S.A.G.E Cloud Auto-Archiver Report (`{elapsed}s`)",
             f"- **Live Classes DVR-Locked:** `{len(live_locked)}`",
             f"- **Already Backed Up in MSM D1:** `{already_backed}`",
-            f"- **Processed This Cycle:** `{len(results)}`",
+            f"- **Processed This Cycle:** `{len(results)}` (`{effective_mode}`)",
             "",
             "| Lecture | Status | Size / Duration | MSM D1 |",
             "| :--- | :--- | :--- | :--- |",

@@ -43,10 +43,10 @@ from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig
 CHUNK_SIZE = 19 * 1024 * 1024         # 19 MB (strictly under Bot API 20 MB getFile limit)
 PART_SIZE = 512 * 1024                # 512 KB (max optimal MTProto part size)
 MTPROTO_CONNECTIONS = 4               # 4 properly initialized parallel DC TCP sockets (15-30 MB/s)
-BOT_CHUNK_CONCURRENCY = 2             # 2 parallel HTTPS Bot API chunk uploads (~20-35s for 300 MB)
+BOT_CHUNK_CONCURRENCY = 3             # 3 parallel HTTPS Bot API chunk uploads (~14-18s for 300 MB)
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024  # 4 MB Range slices
 DIRECT_RANGE_WORKERS = 6              # Parallel HTTP Range workers
-HLS_BASE_WORKERS = 8                  # Adaptive: 8 -> 4 -> 2 on 403/429
+HLS_BASE_WORKERS = 10                 # Adaptive: 10 -> 4 -> 2 on 403/429
 
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -72,6 +72,13 @@ def fmt_bytes(n: float) -> str:
             return f"{n:.2f} {unit}" if unit != "B" else f"{int(n)} B"
         n /= 1024.0
     return f"{int(n)} B"
+
+
+def mask_id(val: str) -> str:
+    s = str(val or "").strip()
+    if len(s) <= 6:
+        return "***"
+    return f"{s[:3]}****{s[-4:]}"
 
 
 def fmt_duration(sec: int) -> str:
@@ -233,7 +240,7 @@ class AdaptiveFetcher:
                 else:
                     await asyncio.sleep(min(0.8 * (attempt + 1), 4.5))
 
-        raise last_err or RuntimeError(f"Failed fetch: {raw_url[:80]}")
+        raise last_err or RuntimeError("Failed HLS segment/playlist fetch after retries")
 
 
 def parse_master_m3u8(text: str, base_url: str, target_quality: str) -> tuple[str, str]:
@@ -708,7 +715,7 @@ async def upload_chunks_via_bot_api(
                             spd = c_len / max(0.1, time.time() - t_ch)
                             log(f"  [Chunk {idx + 1}/{total_chunks}] Bot-HTTPS OK ({fmt_bytes(c_len)} · {fmt_bytes(spd)}/s)")
                             # Small pacing gap to stay smoothly inside Telegram channel msg/min window
-                            await asyncio.sleep(0.35)
+                            await asyncio.sleep(0.25)
                             return
 
                         retry_after = (jd.get("parameters") or {}).get("retry_after")
@@ -967,7 +974,7 @@ async def sync_msm_d1(
             ) as resp:
                 txt = await resp.text()
                 if resp.status < 300:
-                    log(f"[MSM D1 Sync] Saved ✓ ({batch_id}:{video_id})")
+                    log("[MSM D1 Sync] Saved to MSM Study D1 ✓")
                     return True
                 log(f"[MSM D1 Sync] HTTP {resp.status}: {txt[:160]}")
         except Exception as e:
@@ -1027,11 +1034,11 @@ async def run_upload_job(
                         s_url = ld["urls"]["stream"]
                         d_url = ld["urls"].get("download") or f"{s_url}?dl=1"
                         f_sz = int((ld.get("video") or {}).get("file_size") or 0)
-                        log(f"[Dedup-ZeroReupload] '{title}' ({ext_key}) already in S.A.G.E Cloud! Reusing {s_url}")
+                        log(f"[Dedup-ZeroReupload] '{title}' already in S.A.G.E Cloud! Reusing existing vault entry ✓")
                         synced = await sync_msm_d1(http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids, title, s_url, d_url, f_sz, quality)
                         return {"status": "reused", "stream_url": s_url, "download_url": d_url, "msm_synced": synced}
                     if ld.get("inProgress"):
-                        log(f"[Lock-Skip] '{title}' ({ext_key}) is already uploading in another worker. Skipping duplicate!")
+                        log(f"[Lock-Skip] '{title}' is already uploading in another worker. Skipping duplicate!")
                         return {"status": "skipped_in_progress"}
                     if ld.get("acquired"):
                         lock_acquired = True
@@ -1065,7 +1072,7 @@ async def run_upload_job(
                         jd = await r.json()
                         if jd.get("exists") and jd.get("video"):
                             existing_stream = jd["video"]
-                            log(f"[Dedup-SHA256] Identical file already stored: {existing_stream['id']} (0-byte reuse!)")
+                            log(f"[Dedup-SHA256] Identical file already stored: {mask_id(existing_stream['id'])} (0-byte reuse!)")
             except Exception as e:
                 log(f"[Warn] Dedup check skipped: {e}")
 
@@ -1105,7 +1112,7 @@ async def run_upload_job(
                 reg_txt = await resp.text()
                 if resp.status >= 400:
                     raise RuntimeError(f"S.A.G.E Cloud D1 register failed ({resp.status}): {reg_txt}")
-                log(f"[D1] Registered in S.A.G.E Cloud: {sage_id}" + (f" (full_msg_id={f_msg_id})" if f_msg_id else ""))
+                log(f"[D1] Registered in S.A.G.E Cloud: {mask_id(sage_id)}" + (f" (TG #{f_msg_id})" if f_msg_id else ""))
 
         # --- PART A: 19 MB CHUNKS VIA DIRECT BOT API HTTPS (ZERO TG_STRING_SESSION!) ---
         if mode in ("dual", "chunks_only"):
@@ -1240,7 +1247,7 @@ async def main():
     if res.get("size"):
         summary.append(f"- **Size & Duration:** `{fmt_bytes(res['size'])}` · `{fmt_duration(res.get('duration', 0))}`")
     if res.get("stream_url"):
-        summary.append(f"- **Stream URL:** `{res['stream_url']}`")
+        summary.append(f"- **Vault Entry:** `{mask_id(res.get('id', ''))}` (Open S.A.G.E Cloud Admin for full URL)")
     if res.get("full_msg_id"):
         summary.append(f"- **Full Telegram Video:** Message ID `{res['full_msg_id']}`")
     elif res.get("full_video_warning"):
