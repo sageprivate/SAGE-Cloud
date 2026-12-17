@@ -1073,66 +1073,12 @@ async def run_upload_job(
         stream_url = ""
         download_url = ""
         full_msg_id = None
+        full_video_warning = ""
+        msm_synced = False
 
-        # --- PART A: 19 MB CHUNKS VIA DIRECT BOT API HTTPS (ZERO TG_STRING_SESSION!) ---
-        if mode in ("dual", "chunks_only"):
-            if existing_stream:
-                sage_id = existing_stream["id"]
-                stream_url = f"{sage_url}/v/{sage_id}.mp4"
-                download_url = f"{stream_url}?dl=1"
-            else:
-                if not chunk_channel or not bot_token:
-                    raise RuntimeError("CHUNK_CHANNEL_ID aur BOT_TOKEN required hain chunks/dual mode ke liye.")
-                chunks_meta = await upload_chunks_via_bot_api(http, bot_token, chunk_channel, mp4_path, file_size, sage_id)
-                if sage_url and sage_key:
-                    stream_url = f"{sage_url}/v/{sage_id}.mp4"
-                    download_url = f"{stream_url}?dl=1"
-
-        # --- PART B: FULL 2-HOUR SEEKABLE VIDEO VIA INITIALIZED PARALLEL MTPROTO ---
-        if mode in ("dual", "full_only") and not existing_stream:
-            if not full_channel:
-                raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
-            if file_size > 2000 * 1024 * 1024:
-                log(f"[Full Video] Skipped: {fmt_bytes(file_size)} > 2 GB Telegram limit")
-            else:
-                own_client = shared_client is None
-                client = shared_client
-                pool = shared_pool
-                if own_client:
-                    if not (api_id and api_hash and string_session):
-                        raise RuntimeError("API_ID, API_HASH aur TG_STRING_SESSION required hain Full TG Video mode ke liye.")
-                    log("[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video...")
-                    client = await connect_mtproto_client(api_id, api_hash, string_session)
-                    pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
-                    await pool.start()
-                try:
-                    full_entity = await client.get_input_entity(int(full_channel))
-                    log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via Initialized MTProto ({len(pool.senders) or 1} sockets)...")
-                    inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
-                    cap_lines = [
-                        f"🎬 **{title}**",
-                        f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
-                    ]
-                    if stream_url:
-                        cap_lines.append(f"⚡ Stream: {stream_url}")
-                    sent_full = await send_file_safe(
-                        client,
-                        full_entity,
-                        inp_full,
-                        thumb=thumb_path,
-                        caption="\n".join(cap_lines),
-                        attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
-                        supports_streaming=True,
-                    )
-                    full_msg_id = sent_full.id
-                    log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
-                finally:
-                    if own_client:
-                        await pool.close()
-                        await client.disconnect()
-
-        # --- REGISTER IN S.A.G.E CLOUD D1 ---
-        if sage_url and sage_key and not existing_stream:
+        async def _register_sage_d1(f_msg_id):
+            if not (sage_url and sage_key) or existing_stream:
+                return
             payload = {
                 "id": sage_id,
                 "title": title,
@@ -1142,7 +1088,7 @@ async def run_upload_job(
                 "height": height,
                 "sha256": sha256,
                 "mode": mode,
-                "full_msg_id": full_msg_id,
+                "full_msg_id": f_msg_id,
                 "full_channel_id": full_channel or None,
                 "source_tag": ext_batch_id or "sage-cloud",
                 "batch_id": ext_batch_id,
@@ -1159,17 +1105,85 @@ async def run_upload_job(
                 reg_txt = await resp.text()
                 if resp.status >= 400:
                     raise RuntimeError(f"S.A.G.E Cloud D1 register failed ({resp.status}): {reg_txt}")
-                log(f"[D1] Registered in S.A.G.E Cloud: {sage_id}")
+                log(f"[D1] Registered in S.A.G.E Cloud: {sage_id}" + (f" (full_msg_id={f_msg_id})" if f_msg_id else ""))
 
-        # --- OPTIONAL MSM STUDY D1 EXTREME BACKUP SYNC ---
-        msm_synced = await sync_msm_d1(
-            http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
-            title, stream_url, download_url, file_size, chosen_q
-        )
+        # --- PART A: 19 MB CHUNKS VIA DIRECT BOT API HTTPS (ZERO TG_STRING_SESSION!) ---
+        if mode in ("dual", "chunks_only"):
+            if existing_stream:
+                sage_id = existing_stream["id"]
+                stream_url = f"{sage_url}/v/{sage_id}.mp4"
+                download_url = f"{stream_url}?dl=1"
+            else:
+                if not chunk_channel or not bot_token:
+                    raise RuntimeError("CHUNK_CHANNEL_ID aur BOT_TOKEN required hain chunks/dual mode ke liye.")
+                chunks_meta = await upload_chunks_via_bot_api(http, bot_token, chunk_channel, mp4_path, file_size, sage_id)
+                if sage_url and sage_key:
+                    stream_url = f"{sage_url}/v/{sage_id}.mp4"
+                    download_url = f"{stream_url}?dl=1"
+                # Register chunks in D1 & sync MSM Study IMMEDIATELY so Part A is NEVER lost if Part B fails!
+                await _register_sage_d1(None)
+            msm_synced = await sync_msm_d1(
+                http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                title, stream_url, download_url, file_size, chosen_q
+            )
+
+        # --- PART B: FULL 2-HOUR SEEKABLE VIDEO VIA INITIALIZED PARALLEL MTPROTO ---
+        if mode in ("dual", "full_only") and not existing_stream:
+            try:
+                if not full_channel:
+                    raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
+                if file_size > 2000 * 1024 * 1024:
+                    full_video_warning = f"Skipped Full TG Video: {fmt_bytes(file_size)} > 2 GB Telegram limit"
+                    log(f"[Full Video] {full_video_warning}")
+                else:
+                    own_client = shared_client is None
+                    client = shared_client
+                    pool = shared_pool
+                    if own_client:
+                        if not (api_id and api_hash and string_session):
+                            raise RuntimeError("API_ID, API_HASH aur TG_STRING_SESSION required hain Full TG Video mode ke liye.")
+                        log("[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video...")
+                        client = await connect_mtproto_client(api_id, api_hash, string_session)
+                        pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+                        await pool.start()
+                    try:
+                        full_entity = await client.get_input_entity(int(full_channel))
+                        log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via Initialized MTProto ({len(pool.senders) or 1} sockets)...")
+                        inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
+                        cap_lines = [
+                            f"🎬 **{title}**",
+                            f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
+                        ]
+                        if stream_url:
+                            cap_lines.append(f"⚡ Stream: {stream_url}")
+                        sent_full = await send_file_safe(
+                            client,
+                            full_entity,
+                            inp_full,
+                            thumb=thumb_path,
+                            caption="\n".join(cap_lines),
+                            attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
+                            supports_streaming=True,
+                        )
+                        full_msg_id = sent_full.id
+                        log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
+                    finally:
+                        if own_client and pool is not None:
+                            await pool.close()
+                        if own_client and client is not None:
+                            await client.disconnect()
+
+                    # Update D1 row with full_msg_id (or create row if mode == full_only)
+                    await _register_sage_d1(full_msg_id)
+            except Exception as part_b_err:
+                if mode == "full_only":
+                    raise
+                full_video_warning = str(part_b_err)[:260]
+                log(f"[Warn] Full 2-Hr TG Video skipped ({full_video_warning}) — 19 MB Stream & MSM D1 backup are ALREADY SAVED ✓")
 
         elapsed = int(time.time() - t_start)
         return {
-            "status": "reused" if existing_stream else "uploaded",
+            "status": "reused" if existing_stream else ("partial_stream_ok" if full_video_warning else "uploaded"),
             "id": sage_id,
             "title": title,
             "size": file_size,
@@ -1178,6 +1192,7 @@ async def run_upload_job(
             "stream_url": stream_url,
             "download_url": download_url,
             "full_msg_id": full_msg_id,
+            "full_video_warning": full_video_warning,
             "msm_synced": msm_synced,
         }
     finally:
@@ -1228,6 +1243,8 @@ async def main():
         summary.append(f"- **Stream URL:** `{res['stream_url']}`")
     if res.get("full_msg_id"):
         summary.append(f"- **Full Telegram Video:** Message ID `{res['full_msg_id']}`")
+    elif res.get("full_video_warning"):
+        summary.append(f"- **Full Telegram Video:** ⚠️ {res['full_video_warning']}")
     if cfg["video_id"]:
         summary.append(f"- **MSM Study D1 Sync:** {'✅ Saved' if res.get('msm_synced') else '⚠️ Skipped'}")
 
