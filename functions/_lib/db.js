@@ -5,6 +5,8 @@ export const CORS_HEADERS = {
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Disposition",
 };
 
+export const VIDEO_META_CACHE_PREFIX = "https://sage-cache.internal/video-meta-v1/";
+
 const enc = new TextEncoder();
 
 export function jsonRes(data, status = 200, extraHeaders = {}) {
@@ -27,6 +29,14 @@ export async function sha256Hex(str) {
 export function randomHex(byteLen = 16) {
   const bytes = crypto.getRandomValues(new Uint8Array(byteLen));
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function purgeVideoMetaCache(videoId) {
+  try {
+    if (typeof caches === "undefined" || !caches.default || !videoId) return;
+    const key = new Request(`${VIDEO_META_CACHE_PREFIX}${encodeURIComponent(String(videoId))}`);
+    await caches.default.delete(key);
+  } catch (_) {}
 }
 
 let schemaReady = false;
@@ -81,9 +91,13 @@ export async function ensureSchema(db) {
     )`),
   ]);
 
-  // Safe migration for existing D1 databases created before v3 (ignore if column exists)
+  // Safe migration for pre-v3 D1 databases without throwing an ALTER error on every cold start
   try {
-    await db.prepare(`ALTER TABLE videos ADD COLUMN ext_key TEXT`).run();
+    const cols = await db.prepare(`PRAGMA table_info(videos)`).all();
+    const hasExtKey = (cols?.results || []).some((c) => c.name === "ext_key");
+    if (!hasExtKey) {
+      await db.prepare(`ALTER TABLE videos ADD COLUMN ext_key TEXT`).run();
+    }
   } catch (_) {}
   try {
     await db.prepare(`CREATE INDEX IF NOT EXISTS idx_videos_ext_key ON videos(ext_key)`).run();
@@ -133,6 +147,13 @@ export function isAdminAuthorized(request, env) {
   const cookieKey = getCookie(request, "sage_admin_key");
   if (cookieKey && timingSafeEqual(cookieKey, expected)) return true;
   return false;
+}
+
+export function hasScope(auth, requiredScope) {
+  if (!auth || !auth.ok) return false;
+  if (auth.isAdmin) return true;
+  const scopes = Array.isArray(auth.scopes) ? auth.scopes : [];
+  return scopes.includes("admin") || scopes.includes(requiredScope);
 }
 
 export async function verifyAuth(request, env, waitUntil = null) {
