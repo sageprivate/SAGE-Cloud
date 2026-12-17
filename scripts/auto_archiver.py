@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — Automatic Scheduled Lecture Archiver + Live DVR Lock (v2.0)
-1. Calls MSM Study GET /g/archiver-scan?batches=... (with X-MSM-Relay-Key)
-   - Live classes: MSM Study automatically captures & locks their fresh DVR signed URL in D1!
-   - Ended classes (not in permanent_video_vault): returned as ready-to-archive candidates!
-2. Sequentially archives up to MAX_PER_RUN ended lectures (default 3) using ONE lazy shared MTProtoSessionManager
-   - Opens MTProto pool only when upload starts (zero idle socket rot during HLS download & FFmpeg remux!)
-   - Holds D1 __mtproto_session__ lease across the cycle to prevent AUTH_KEY_DUPLICATED with manual runs
-   - Auto-pings & refreshes any idle sockets between lectures + caches resolved channel entities
-   - 3-Layer Zero-Duplicate Protection ensures no class is EVER uploaded twice!
-   - Auto-syncs permanent S.A.G.E Cloud URL back into MSM Study D1!
+S.A.G.E Cloud — Automatic Scheduled Lecture Archiver + Live DVR Lock (v1.1)
+- Calls MSM Study GET /g/archiver-scan?batches=... (with X-MSM-Relay-Key)
+- Live classes -> auto DVR Capture Lock in MSM Study D1
+- Ended classes -> sequential archive (Bot API Direct HTTPS for 19 MB chunks + Initialized MTProto for Full 2-Hr TG video)
+- Skips opening TG_STRING_SESSION completely when UPLOAD_MODE == chunks_only!
 """
 
 import asyncio
@@ -22,10 +17,10 @@ import aiohttp
 
 from sage_mtproto_upload import (
     MTPROTO_CONNECTIONS,
-    MTProtoSessionManager,
+    ParallelMTProtoPool,
+    connect_mtproto_client,
     fmt_bytes,
     fmt_duration,
-    install_fast_event_loop,
     log,
     run_upload_job,
 )
@@ -44,7 +39,6 @@ async def main():
     max_per_run = max(1, min(6, int(os.environ.get("MAX_PER_RUN", "3") or "3")))
     mode = (os.environ.get("UPLOAD_MODE", "dual") or "dual").strip().lower()
     quality = (os.environ.get("TARGET_QUALITY", "480p") or "480p").strip()
-    inter_cooldown = max(5, min(60, int(os.environ.get("INTER_LECTURE_COOLDOWN", "15") or "15")))
 
     sage_url = os.environ.get("SAGE_CLOUD_URL", "").strip().rstrip("/")
     sage_key = os.environ.get("SAGE_ADMIN_KEY", "").strip()
@@ -91,16 +85,13 @@ async def main():
             log(f"[Auto-Archiver] Nothing to upload right now. Exiting cleanly in {time.time() - t0:.1f}s!")
             return
 
-        # Lazy shared MTProto manager: connects only when upload starts (zero idle socket rot during downloads!)
-        session_mgr = MTProtoSessionManager(
-            api_id=api_id,
-            api_hash=api_hash,
-            string_session=string_session,
-            http=http,
-            sage_url=sage_url,
-            sage_key=sage_key,
-            connections=MTPROTO_CONNECTIONS,
-        )
+        needs_mtproto = mode in ("dual", "full_only")
+        client = None
+        pool = None
+        if needs_mtproto:
+            client = await connect_mtproto_client(api_id, api_hash, string_session)
+            pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+            await pool.start()
 
         results = []
         try:
@@ -142,20 +133,22 @@ async def main():
                             "msm_callback_url": f"{msm_origin}/g/marya-save",
                         },
                         http=http,
-                        session_mgr=session_mgr,
+                        shared_client=client,
+                        shared_pool=pool,
                     )
                     results.append({"title": title, **res})
                 except Exception as err:
                     log(f"[ERROR] Failed archiving '{title}': {err}")
                     results.append({"title": title, "status": "failed", "error": str(err)[:180]})
 
-                # Anti-FloodWait cooldown between consecutive lectures (skip sleep if reused/skipped!)
-                last_status = (results[-1].get("status") or "") if results else ""
-                if i + 1 < len(batch_slice) and last_status == "uploaded":
-                    log(f"[Cooldown] Sleeping {inter_cooldown}s before next lecture (anti-FloodWait)...")
-                    await asyncio.sleep(inter_cooldown)
+                if i + 1 < len(batch_slice):
+                    log("[Cooldown] Sleeping 15s before next lecture (anti-FloodWait)...")
+                    await asyncio.sleep(15)
         finally:
-            await session_mgr.close()
+            if pool is not None:
+                await pool.close()
+            if client is not None:
+                await client.disconnect()
 
         elapsed = int(time.time() - t0)
         md = [
@@ -180,5 +173,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    install_fast_event_loop()
     asyncio.run(main())
