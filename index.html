@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>S.A.G.E Cloud · MTProto Turbo Vaultx</title>
+  <title>S.A.G.E Cloud · MTProto Turbo Vault</title>
   <style>
     :root {
       --bg: #000000;
-      --surface: rgba(20, 20, 22, 0.82);
+      --surface: rgba(20, 20, 22, 0.84);
       --border: rgba(255, 255, 255, 0.12);
       --text: #ffffff;
       --muted: #9ca3af;
@@ -25,6 +25,7 @@
       border: 1px solid var(--border);
       border-radius: 18px;
       padding: 20px;
+      margin-bottom: 18px;
     }
     header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 22px; flex-wrap: wrap; }
     .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.35rem; letter-spacing: 0.5px; }
@@ -33,7 +34,7 @@
     .badge.ok { color: var(--green); border-color: rgba(16, 185, 129, 0.4); }
     .btn {
       background: var(--red); color: #fff; border: none; border-radius: 12px; padding: 11px 18px;
-      font-weight: 700; cursor: pointer; font-size: 0.92rem; transition: 0.18s ease;
+      font-weight: 700; cursor: pointer; font-size: 0.92rem; transition: 0.18s ease; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     }
     .btn:hover { box-shadow: 0 0 20px var(--red-glow); transform: translateY(-1px); }
     .btn:disabled { opacity: 0.5; cursor: not-allowed; transform: none; }
@@ -50,34 +51,38 @@
     .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
     @media (max-width: 720px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } }
-    .status { margin-top: 12px; padding: 11px 14px; border-radius: 12px; font-size: 0.86rem; display: none; }
+    .status { margin-top: 12px; padding: 11px 14px; border-radius: 12px; font-size: 0.86rem; display: none; word-break: break-all; }
     .status.show { display: block; }
     .status.ok { background: rgba(16,185,129,0.14); border: 1px solid rgba(16,185,129,0.4); color: #6ee7b7; }
     .status.err { background: rgba(232,0,10,0.14); border: 1px solid rgba(232,0,10,0.45); color: #fca5a5; }
-    .vault-list { display: grid; gap: 12px; margin-top: 16px; }
+    .vault-list { display: grid; gap: 10px; margin-top: 14px; }
     .v-card {
       display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap;
-      background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+      background: rgba(255,255,255,0.03); border: 1px solid var(--border); border-radius: 14px; padding: 13px 15px;
     }
-    .v-title { font-weight: 700; font-size: 0.98rem; margin-bottom: 5px; }
-    .v-meta { font-size: 0.78rem; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .v-title { font-weight: 700; font-size: 0.95rem; margin-bottom: 4px; }
+    .v-meta { font-size: 0.77rem; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
     .v-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .hidden { display: none !important; }
     .modal {
       position: fixed; inset: 0; background: rgba(0,0,0,0.86); display: flex; align-items: center;
       justify-content: center; padding: 16px; z-index: 99;
     }
-    .modal-inner { width: 100%; max-width: 820px; }
+    .modal-inner { width: 100%; max-width: 820px; margin-bottom: 0; }
     video { width: 100%; border-radius: 12px; background: #000; max-height: 70vh; }
+    details summary { cursor: pointer; font-weight: 700; font-size: 0.98rem; list-style: none; display: flex; justify-content: space-between; align-items: center; }
+    details summary::-webkit-details-marker { display: none; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
       <div class="brand"><span class="dot"></span> S.A.G.E CLOUD</div>
-      <div style="display:flex;gap:10px;align-items:center;">
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
         <span id="srv-badge" class="badge">Checking...</span>
-        <a id="actions-link" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">Actions Log ↗</a>
+        <a id="archiver-link" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">Auto-Archiver ↗</a>
+        <a id="actions-link" class="btn btn-ghost btn-sm hidden" target="_blank" rel="noopener">Uploader Log ↗</a>
         <button id="logout-btn" class="btn btn-ghost btn-sm hidden">Logout</button>
       </div>
     </header>
@@ -85,7 +90,7 @@
     <!-- LOGIN CARD -->
     <section id="login-card" class="glass" style="max-width:420px;margin:60px auto;">
       <h2 style="margin-bottom:8px;">Admin Access</h2>
-      <p style="color:var(--muted);font-size:0.86rem;margin-bottom:16px;">Enter your <code>SAGE_ADMIN_KEY</code> to unlock MTProto Turbo Uploader & Vault.</p>
+      <p style="color:var(--muted);font-size:0.86rem;margin-bottom:16px;">Enter your <code>SAGE_ADMIN_KEY</code> to unlock MTProto Turbo Uploader, API Keys &amp; Vault.</p>
       <form id="login-form">
         <label>SAGE Admin Key</label>
         <input id="login-key" type="password" placeholder="Enter secret admin key..." required />
@@ -97,7 +102,7 @@
     <!-- MAIN DASHBOARD -->
     <main id="dash" class="hidden">
       <!-- UPLOAD DISPATCHER -->
-      <section class="glass" style="margin-bottom:20px;">
+      <section class="glass">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
           <h3 style="font-size:1.05rem;">⚡ Launch MTProto Turbo Upload (0 MB Mobile Data)</h3>
           <span class="badge ok">19 MB CF Stream + 2 GB Full TG</span>
@@ -106,14 +111,14 @@
           <div class="grid-2" style="margin-bottom:12px;">
             <div>
               <label>Video / Lecture Title</label>
-              <input id="u-title" placeholder="e.g. Waves 10 - Standing Waves" required />
+              <input id="u-title" placeholder="e.g. GOC 04 - Hyperconjugation" required />
             </div>
             <div>
               <label>Source URL (.m3u8 HLS ya Direct .mp4)</label>
               <input id="u-url" placeholder="https://..." required />
             </div>
           </div>
-          <div class="grid-3" style="margin-bottom:14px;">
+          <div class="grid-3">
             <div>
               <label>Upload Mode</label>
               <select id="u-mode">
@@ -138,6 +143,24 @@
         <div id="u-status" class="status"></div>
       </section>
 
+      <!-- API KEYS MANAGER (FOR MSM STUDY & EXTERNAL APPS) -->
+      <section class="glass">
+        <details id="keys-details">
+          <summary>
+            <span>🔑 API Keys (MSM Study &amp; External Apps)</span>
+            <span class="badge" id="keys-count">Manage ▾</span>
+          </summary>
+          <div style="margin-top:14px;">
+            <form id="key-form" style="display:flex;gap:10px;flex-wrap:wrap;">
+              <input id="key-label" placeholder="Key Label (e.g. MSM Study Production)" style="flex:1;min-width:220px;" required />
+              <button id="key-gen-btn" class="btn btn-sm" type="submit">+ Generate API Key</button>
+            </form>
+            <div id="new-key-box" class="status ok"></div>
+            <div id="keys-list" class="vault-list"></div>
+          </div>
+        </details>
+      </section>
+
       <!-- VIDEO VAULT -->
       <section class="glass">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
@@ -146,7 +169,7 @@
             <div id="vault-stats" style="font-size:0.8rem;color:var(--muted);margin-top:3px;">Loading...</div>
           </div>
           <div style="display:flex;gap:8px;flex:1;max-width:360px;">
-            <input id="search-q" placeholder="Search title..." />
+            <input id="search-q" placeholder="Search title or ID..." />
             <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
           </div>
         </div>
@@ -168,6 +191,7 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     const fmtSize = (b) => {
       const units = ["B", "KB", "MB", "GB"];
       let n = Number(b || 0), i = 0;
@@ -184,7 +208,7 @@
     async function checkAuth() {
       const r = await fetch("/api/me");
       const d = await r.json();
-      if (d.authenticated) {
+      if (d.authenticated && d.isAdmin) {
         $("login-card").classList.add("hidden");
         $("dash").classList.remove("hidden");
         $("logout-btn").classList.remove("hidden");
@@ -193,8 +217,11 @@
         if (d.repo) {
           $("actions-link").href = `https://github.com/${d.repo}/actions/workflows/sage-uploader.yml`;
           $("actions-link").classList.remove("hidden");
+          $("archiver-link").href = `https://github.com/${d.repo}/actions/workflows/sage-auto-archiver.yml`;
+          $("archiver-link").classList.remove("hidden");
         }
         loadVault();
+        loadKeys();
       } else {
         $("login-card").classList.remove("hidden");
         $("dash").classList.add("hidden");
@@ -225,6 +252,78 @@
       location.reload();
     };
 
+    // --- API KEYS ---
+    async function loadKeys() {
+      const r = await fetch("/api/keys");
+      const d = await r.json();
+      if (!d.ok) return;
+      const keys = d.keys || [];
+      $("keys-count").textContent = `${keys.length} Active ▾`;
+      const list = $("keys-list");
+      if (!keys.length) {
+        list.innerHTML = `<div style="color:var(--muted);font-size:0.84rem;">No API keys yet. Generate one above to connect MSM Study securely.</div>`;
+        return;
+      }
+      list.innerHTML = "";
+      for (const k of keys) {
+        const el = document.createElement("div");
+        el.className = "v-card";
+        const lastUsed = k.last_used_at ? new Date(k.last_used_at).toLocaleString("en-IN") : "Never";
+        el.innerHTML = `
+          <div>
+            <div class="v-title">${esc(k.label)}</div>
+            <div class="v-meta">
+              <span class="mono">${esc(k.key_prefix)}</span>
+              <span>Scopes: ${esc(k.scopes)}</span>
+              <span>Last used: ${esc(lastUsed)}</span>
+            </div>
+          </div>
+          <button class="btn btn-ghost btn-sm rev-btn" style="color:#fca5a5;">Revoke</button>
+        `;
+        el.querySelector(".rev-btn").onclick = async () => {
+          if (!confirm(`Revoke API key "${k.label}"? External apps using it will immediately lose access.`)) return;
+          await fetch(`/api/keys/${k.id}`, { method: "DELETE" });
+          loadKeys();
+        };
+        list.appendChild(el);
+      }
+    }
+
+    $("key-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $("key-gen-btn");
+      const box = $("new-key-box");
+      btn.disabled = true;
+      box.className = "status ok";
+      try {
+        const r = await fetch("/api/keys", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label: $("key-label").value.trim() }),
+        });
+        const d = await r.json();
+        if (d.ok && d.api_key) {
+          $("key-label").value = "";
+          box.innerHTML = `
+            <div style="margin-bottom:6px;"><strong>New API Key Generated (copy now — shown only once):</strong></div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <code class="mono" style="background:rgba(0,0,0,0.45);padding:6px 10px;border-radius:8px;flex:1;">${esc(d.api_key)}</code>
+              <button type="button" class="btn btn-sm" id="copy-new-key">Copy Key</button>
+            </div>
+          `;
+          box.classList.add("show");
+          $("copy-new-key").onclick = (ev) => {
+            navigator.clipboard.writeText(d.api_key);
+            ev.target.textContent = "Copied ✓";
+          };
+          loadKeys();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    // --- MANUAL UPLOAD DISPATCH ---
     $("upload-form").onsubmit = async (e) => {
       e.preventDefault();
       const btn = $("u-btn");
@@ -246,7 +345,9 @@
         const d = await r.json();
         if (d.ok) {
           st.className = "status ok show";
-          st.innerHTML = `Queued on GitHub Actions ✓ — Safe to close tab! <a href="${d.actionsUrl}" target="_blank" style="color:#fff;text-decoration:underline;margin-left:6px;">Open Live Log ↗</a>`;
+          st.innerHTML = d.skipped
+            ? `${esc(d.message || "Already uploaded ✓")}`
+            : `Queued on GitHub Actions ✓ — Safe to close tab! <a href="${esc(d.actionsUrl)}" target="_blank" style="color:#fff;text-decoration:underline;margin-left:6px;">Open Live Log ↗</a>`;
           $("u-title").value = "";
           $("u-url").value = "";
         } else {
@@ -262,6 +363,7 @@
       }
     };
 
+    // --- VIDEO VAULT ---
     async function loadVault() {
       const q = encodeURIComponent($("search-q").value.trim());
       const r = await fetch(`/api/videos?q=${q}`);
@@ -279,13 +381,14 @@
         el.className = "v-card";
         el.innerHTML = `
           <div>
-            <div class="v-title">${v.title.replace(/</g, "&lt;")}</div>
+            <div class="v-title">${esc(v.title)}</div>
             <div class="v-meta">
               <span>${fmtSize(v.file_size)}</span>
               <span>${fmtDur(v.duration)}</span>
-              <span>Mode: ${v.mode}</span>
+              <span>Mode: ${esc(v.mode)}</span>
               <span>Chunks: ${v.total_chunks}</span>
               ${v.full_msg_id ? `<span>TG Full #${v.full_msg_id}</span>` : ""}
+              ${v.ext_key ? `<span class="mono">${esc(v.ext_key)}</span>` : ""}
             </div>
           </div>
           <div class="v-actions">
