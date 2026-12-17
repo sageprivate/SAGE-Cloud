@@ -1,4 +1,4 @@
-import { CORS_HEADERS, ensureSchema } from "../_lib/db.js";
+import { CORS_HEADERS, VIDEO_META_CACHE_PREFIX, ensureSchema } from "../_lib/db.js";
 
 function parseRange(header, totalSize) {
   if (!header || !header.startsWith("bytes=")) return null;
@@ -20,10 +20,53 @@ function parseRange(header, totalSize) {
   return { start, end: Math.min(end, totalSize - 1) };
 }
 
+function getEdgeCache() {
+  return typeof caches !== "undefined" && caches.default ? caches.default : null;
+}
+
+async function getVideoWithChunks(db, videoId) {
+  const cache = getEdgeCache();
+  const cacheKey = new Request(`${VIDEO_META_CACHE_PREFIX}${encodeURIComponent(videoId)}`);
+  if (cache) {
+    try {
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        const parsed = await cached.json();
+        if (parsed && parsed.video && Array.isArray(parsed.chunks) && parsed.chunks.length) {
+          return parsed;
+        }
+      }
+    } catch (_) {}
+  }
+
+  const [video, chunksRes] = await Promise.all([
+    db.prepare(`SELECT * FROM videos WHERE id = ?`).bind(videoId).first(),
+    db.prepare(
+      `SELECT chunk_index, bot_file_id, byte_start, byte_end, chunk_size
+       FROM chunks WHERE video_id = ? ORDER BY chunk_index ASC`
+    ).bind(videoId).all(),
+  ]);
+  const chunks = chunksRes?.results || [];
+  const payload = { video, chunks };
+
+  if (cache && video && video.total_chunks && chunks.length) {
+    await cache.put(
+      cacheKey,
+      new Response(JSON.stringify(payload), {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": "public, max-age=300",
+        },
+      })
+    ).catch(() => {});
+  }
+  return payload;
+}
+
 async function getTelegramFilePath(botToken, fileId, forceRefresh = false) {
-  const cache = caches.default;
+  const cache = getEdgeCache();
   const cacheKey = new Request(`https://sage-cache.internal/tg-path-v2/${encodeURIComponent(fileId)}`);
-  if (!forceRefresh) {
+  if (!forceRefresh && cache) {
     const cached = await cache.match(cacheKey);
     if (cached) {
       const p = await cached.text();
@@ -37,16 +80,20 @@ async function getTelegramFilePath(botToken, fileId, forceRefresh = false) {
     throw new Error(`Telegram getFile failed: ${JSON.stringify(data)}`);
   }
   const filePath = data.result.file_path;
-  await cache.put(
-    cacheKey,
-    new Response(filePath, { headers: { "Cache-Control": "public, max-age=2400" } })
-  ).catch(() => {});
+  if (cache) {
+    await cache.put(
+      cacheKey,
+      new Response(filePath, { headers: { "Cache-Control": "public, max-age=2400" } })
+    ).catch(() => {});
+  }
   return filePath;
 }
 
-async function fetchTelegramChunkRange(botToken, fileId, localStart, localEnd) {
+async function fetchTelegramChunkRange(botToken, fileId, localStart, localEnd, prefetchedPath = null) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    const filePath = await getTelegramFilePath(botToken, fileId, attempt > 0);
+    const filePath = (attempt === 0 && prefetchedPath)
+      ? prefetchedPath
+      : await getTelegramFilePath(botToken, fileId, attempt > 0);
     const tgUrl = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
     const tgResp = await fetch(tgUrl, {
       headers: { Range: `bytes=${localStart}-${localEnd}` },
@@ -56,6 +103,7 @@ async function fetchTelegramChunkRange(botToken, fileId, localStart, localEnd) {
       try { await tgResp.body?.cancel?.(); } catch (_) {}
       continue;
     }
+    try { await tgResp.body?.cancel?.(); } catch (_) {}
     throw new Error(`Telegram chunk fetch failed (${tgResp.status})`);
   }
   throw new Error("Telegram chunk fetch failed after refresh");
@@ -82,16 +130,10 @@ export async function onRequest(context) {
   const url = new URL(request.url);
   const forceDownload = url.searchParams.get("dl") === "1";
 
-  const video = await env.DB.prepare(`SELECT * FROM videos WHERE id = ?`).bind(videoId).first();
+  const { video, chunks } = await getVideoWithChunks(env.DB, videoId);
   if (!video || !video.total_chunks) {
     return new Response("Video not found", { status: 404, headers: CORS_HEADERS });
   }
-
-  const chunksRes = await env.DB.prepare(
-    `SELECT chunk_index, bot_file_id, byte_start, byte_end, chunk_size
-     FROM chunks WHERE video_id = ? ORDER BY chunk_index ASC`
-  ).bind(videoId).all();
-  const chunks = chunksRes.results || [];
   if (!chunks.length) {
     return new Response("Chunks missing", { status: 404, headers: CORS_HEADERS });
   }
@@ -131,6 +173,7 @@ export async function onRequest(context) {
   const neededChunks = chunks.filter((c) => c.byte_end >= start && c.byte_start <= end);
 
   // Fast zero-copy path when request fits inside a single 19 MB chunk (95%+ of seeks & Range downloads!)
+  let initialResp = null;
   if (neededChunks.length === 1) {
     const ch = neededChunks[0];
     const localStart = Math.max(0, start - ch.byte_start);
@@ -139,44 +182,112 @@ export async function onRequest(context) {
     if (tgResp.status === 206 || (localStart === 0 && localEnd === ch.chunk_size - 1)) {
       return new Response(tgResp.body, { status: parsed ? 206 : 200, headers: respHeaders });
     }
+    // Telegram returned 200 for a mid-chunk slice: reuse response body directly (no leak, no duplicate fetch!)
+    initialResp = tgResp;
+  }
+
+  // Pull-based streaming with strict consumer backpressure & next-chunk file_path prefetch
+  let chunkIdx = 0;
+  let reader = null;
+  let skip = 0;
+  let remaining = 0;
+  let prefetchedPathPromise = null;
+
+  async function openNextChunk() {
+    while (chunkIdx < neededChunks.length) {
+      const idx = chunkIdx++;
+      const ch = neededChunks[idx];
+      const localStart = Math.max(0, start - ch.byte_start);
+      const localEnd = Math.min(ch.chunk_size - 1, end - ch.byte_start);
+      const needLen = localEnd - localStart + 1;
+      if (needLen <= 0) continue;
+
+      const curPrefetch = prefetchedPathPromise;
+      const upcoming = neededChunks[chunkIdx];
+      prefetchedPathPromise = upcoming
+        ? getTelegramFilePath(botToken, upcoming.bot_file_id).catch(() => null)
+        : null;
+
+      let tgResp;
+      if (idx === 0 && initialResp) {
+        tgResp = initialResp;
+        initialResp = null;
+      } else {
+        const pathHint = curPrefetch ? await curPrefetch : null;
+        tgResp = await fetchTelegramChunkRange(botToken, ch.bot_file_id, localStart, localEnd, pathHint);
+      }
+
+      reader = tgResp.body.getReader();
+      skip = tgResp.status === 206 ? 0 : localStart;
+      remaining = needLen;
+      return true;
+    }
+    return false;
   }
 
   const stream = new ReadableStream({
-    async start(controller) {
+    async pull(controller) {
       try {
-        for (const ch of neededChunks) {
-          const localStart = Math.max(0, start - ch.byte_start);
-          const localEnd = Math.min(ch.chunk_size - 1, end - ch.byte_start);
-          const needLen = localEnd - localStart + 1;
-
-          const tgResp = await fetchTelegramChunkRange(botToken, ch.bot_file_id, localStart, localEnd);
-          const reader = tgResp.body.getReader();
-          let skip = tgResp.status === 206 ? 0 : localStart;
-          let remaining = needLen;
-
-          while (remaining > 0) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            let buf = value;
-            if (skip > 0) {
-              if (buf.byteLength <= skip) {
-                skip -= buf.byteLength;
-                continue;
-              }
-              buf = buf.subarray(skip);
-              skip = 0;
+        while (true) {
+          if (!reader || remaining <= 0) {
+            if (reader) {
+              await reader.cancel().catch(() => {});
+              reader = null;
             }
-            if (buf.byteLength > remaining) {
-              buf = buf.subarray(0, remaining);
+            const opened = await openNextChunk();
+            if (!opened) {
+              controller.close();
+              return;
             }
-            controller.enqueue(buf);
-            remaining -= buf.byteLength;
           }
-          await reader.cancel().catch(() => {});
+
+          const { done, value } = await reader.read();
+          if (done) {
+            reader = null;
+            if (remaining > 0) {
+              throw new Error(`Upstream Telegram chunk ended early (${remaining} bytes short)`);
+            }
+            continue;
+          }
+
+          let buf = value;
+          if (skip > 0) {
+            if (buf.byteLength <= skip) {
+              skip -= buf.byteLength;
+              continue;
+            }
+            buf = buf.subarray(skip);
+            skip = 0;
+          }
+          if (buf.byteLength > remaining) {
+            buf = buf.subarray(0, remaining);
+          }
+          if (buf.byteLength > 0) {
+            remaining -= buf.byteLength;
+            controller.enqueue(buf);
+            if (remaining === 0 && reader) {
+              await reader.cancel().catch(() => {});
+              reader = null;
+            }
+            return;
+          }
         }
-        controller.close();
       } catch (err) {
+        if (reader) {
+          await reader.cancel().catch(() => {});
+          reader = null;
+        }
         controller.error(err);
+      }
+    },
+    async cancel() {
+      if (reader) {
+        await reader.cancel().catch(() => {});
+        reader = null;
+      }
+      if (initialResp) {
+        await initialResp.body?.cancel?.().catch(() => {});
+        initialResp = null;
       }
     },
   });
