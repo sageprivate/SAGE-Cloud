@@ -871,7 +871,7 @@ async def run_upload_job(
                 async with http.post(
                     f"{sage_url}/api/lock/acquire",
                     headers={"X-Sage-Key": sage_key, "Content-Type": "application/json"},
-                    json={"lock_key": ext_key, "title": title},
+                    json={"lock_key": ext_key, "title": title, "claim_dispatch": True},
                     timeout=aiohttp.ClientTimeout(total=15),
                 ) as lr:
                     ld = await lr.json(content_type=None)
