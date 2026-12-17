@@ -107,6 +107,7 @@ jobs:
           FULL_VIDEO_CHANNEL_ID: ${{ secrets.FULL_VIDEO_CHANNEL_ID }}
           SAGE_CLOUD_URL: ${{ secrets.SAGE_CLOUD_URL }}
           SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
+          MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
           MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
           SOURCE_URL: ${{ github.event.inputs.source_url }}
           VIDEO_TITLE: ${{ github.event.inputs.title }}
