@@ -1,0 +1,87 @@
+name: S.A.G.E Cloud MTProto Uploader
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_url:
+        description: "HLS (.m3u8) ya Direct Video URL"
+        required: true
+        type: string
+      title:
+        description: "Video / Lecture Title"
+        required: true
+        type: string
+      mode:
+        description: "Upload Mode"
+        required: true
+        default: "dual"
+        type: choice
+        options:
+          - dual
+          - chunks_only
+          - full_only
+      quality:
+        description: "Target Quality (HLS ke liye)"
+        required: false
+        default: "480p"
+        type: string
+      video_id:
+        description: "Optional External Video ID (MSM Study sync)"
+        required: false
+        default: ""
+        type: string
+      batch_id:
+        description: "Optional Batch ID (MSM Study sync)"
+        required: false
+        default: ""
+        type: string
+      msm_callback_url:
+        description: "Optional MSM Study D1 Callback URL"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: sage-upload-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  turbo-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install MTProto Turbo Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install telethon cryptg aiohttp cryptography
+          which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+
+      - name: Run S.A.G.E Cloud MTProto Engine
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHUNK_CHANNEL_ID: ${{ secrets.CHUNK_CHANNEL_ID }}
+          FULL_VIDEO_CHANNEL_ID: ${{ secrets.FULL_VIDEO_CHANNEL_ID }}
+          SAGE_CLOUD_URL: ${{ secrets.SAGE_CLOUD_URL }}
+          SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
+          MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
+          SOURCE_URL: ${{ github.event.inputs.source_url }}
+          VIDEO_TITLE: ${{ github.event.inputs.title }}
+          UPLOAD_MODE: ${{ github.event.inputs.mode }}
+          TARGET_QUALITY: ${{ github.event.inputs.quality }}
+          EXT_VIDEO_ID: ${{ github.event.inputs.video_id }}
+          EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
+          MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
+        run: python scripts/sage_mtproto_upload.py
