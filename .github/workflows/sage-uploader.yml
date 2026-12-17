@@ -53,6 +53,9 @@ on:
 
 # CRITICAL: Shared global lock with sage-auto-archiver.yml so two GitHub IPs NEVER
 # use TG_STRING_SESSION simultaneously (permanently prevents AuthKeyDuplicatedError!)
+permissions:
+  contents: read
+
 concurrency:
   group: sage-tg-session-global
   cancel-in-progress: false
