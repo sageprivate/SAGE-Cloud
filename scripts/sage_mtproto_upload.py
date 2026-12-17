@@ -46,7 +46,7 @@ MTPROTO_CONNECTIONS = 4               # 4 properly initialized parallel DC TCP s
 BOT_CHUNK_CONCURRENCY = 3             # 3 parallel HTTPS Bot API chunk uploads (~14-18s for 300 MB)
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024  # 4 MB Range slices
 DIRECT_RANGE_WORKERS = 6              # Parallel HTTP Range workers
-HLS_BASE_WORKERS = 10                 # Adaptive: 10 -> 4 -> 2 on 403/429
+HLS_BASE_WORKERS = 14                 # Adaptive: 14 -> 6 -> 2 on 403/429
 
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -136,8 +136,22 @@ def apply_cf_sig(raw_url: str, sig: dict, start_unix: str = "") -> str:
     return urlunparse((p.scheme, p.netloc, p.path, p.params, new_q, p.fragment))
 
 
+def unwrap_proxy_url(raw_url: str) -> str:
+    try:
+        p = urlparse(raw_url)
+        if re.match(r"^/proxy/", p.path, re.I):
+            rest = re.sub(r"^/proxy/+", "", p.path, flags=re.I)
+            if re.match(r"^https?://", rest, re.I):
+                return rest + (f"?{p.query}" if p.query else "")
+            if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}/", rest, re.I):
+                return f"https://{rest}" + (f"?{p.query}" if p.query else "")
+    except Exception:
+        pass
+    return raw_url
+
+
 def resolve_rel_url(base_url: str, rel: str) -> str:
-    clean = rel.strip()
+    clean = unwrap_proxy_url(rel.strip())
     if re.search(r"get-hls-key", clean, re.I):
         p = urlparse(base_url.split("?")[0])
         idx = p.path.lower().find("/hls/")
@@ -148,17 +162,27 @@ def resolve_rel_url(base_url: str, rel: str) -> str:
             return f"{p.scheme}://{p.netloc}/{parts[0]}/hls/enc.key"
     if re.match(r"^https?://", clean, re.I):
         return clean
-    return urljoin(base_url.split("?")[0], clean)
+    return unwrap_proxy_url(urljoin(base_url.split("?")[0], clean))
 
 
 class AdaptiveFetcher:
-    """Multi-route HLS fetcher with 403/429 WAF cooldown & automatic concurrency throttling (8 -> 4 -> 2)."""
+    """Multi-route HLS fetcher with relay-key auth (strictly scoped to relay host), 403/429 WAF shield & adaptive throttling."""
 
-    def __init__(self, session: aiohttp.ClientSession, sig: dict, start_unix: str, proxy_base: str = ""):
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        sig: dict,
+        start_unix: str,
+        proxy_base: str = "",
+        relay_host: str = "",
+        relay_key: str = "",
+    ):
         self.session = session
         self.sig = sig
         self.start_unix = start_unix
         self.proxy_base = (proxy_base or "").strip().rstrip("/")
+        self.relay_host = (relay_host or "").strip().lower()
+        self.relay_key = (relay_key or "").strip()
         self.preferred_route = "direct-pw"
         self.throttle_level = 0
         self.pause_until = 0.0
@@ -197,14 +221,21 @@ class AdaptiveFetcher:
             ua = UA_POOL[attempt % len(UA_POOL)]
             hit_403 = False
 
-            for r in self._routes():
+            target_host = urlparse(signed).netloc.lower()
+            is_relay_target = bool(self.relay_host and self.relay_key and target_host == self.relay_host)
+            route_list = [self._routes()[0]] if is_relay_target else self._routes()
+
+            for r in route_list:
                 req_url = (
-                    f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
-                    if r["proxy"]
-                    else signed
+                    signed
+                    if is_relay_target or not r["proxy"]
+                    else f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
                 )
+                req_host = urlparse(req_url).netloc.lower()
                 headers = {"User-Agent": ua, "Accept": "*/*"}
-                if r["referer"]:
+                if self.relay_host and self.relay_key and req_host == self.relay_host:
+                    headers["X-MSM-Relay-Key"] = self.relay_key
+                elif r["referer"]:
                     headers["Referer"] = r["referer"]
                     headers["Origin"] = r["origin"]
                 try:
@@ -345,6 +376,7 @@ async def download_hls_to_mp4(
     work_dir: str,
     proxy_base: str = "",
     start_hint: str = "",
+    relay_key: str = "",
 ) -> tuple[str, str]:
     sig = extract_cf_sig(url)
     start_unix = start_hint or extract_start_param(url)
@@ -352,7 +384,18 @@ async def download_hls_to_mp4(
     if exp_sec > 0:
         log(f"[Info] CloudFront signature remaining: {(exp_sec - time.time()) / 60:.1f} min")
 
-    fetcher = AdaptiveFetcher(session, sig, start_unix, proxy_base=proxy_base)
+    parsed_src = urlparse(url)
+    is_relay_fetch = "/api/fetch" in parsed_src.path.lower() or "/proxy/" in parsed_src.path.lower()
+    relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
+    eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if relay_host else "")
+    fetcher = AdaptiveFetcher(
+        session,
+        sig,
+        start_unix,
+        proxy_base=eff_proxy,
+        relay_host=relay_host,
+        relay_key=relay_key,
+    )
     log("[Step 1/4] Fetching HLS playlist...")
     media_url = url
     media_text = await fetcher.fetch(media_url, as_text=True, retries=6)
@@ -427,7 +470,7 @@ async def download_hls_to_mp4(
                 if queue.empty():
                     break
                 continue
-            if fetcher.throttle_level == 1 and wid >= 4:
+            if fetcher.throttle_level == 1 and wid >= 6:
                 await asyncio.sleep(0.3)
                 if queue.empty():
                     break
@@ -1046,9 +1089,36 @@ async def run_upload_job(
                 log(f"[Warn] Lock check skipped ({e}); continuing safely...")
 
         # --- DOWNLOAD & BUILD SEEKABLE MP4 ---
-        is_hls = ".m3u8" in source_url.lower() or "m3u8" in source_url.lower()
+        src_low = source_url.lower()
+        is_hls = (
+            ".m3u8" in src_low
+            or "m3u8" in src_low
+            or "/api/fetch" in src_low
+            or "/g/fetch" in src_low
+        )
+        if not is_hls and not re.search(r"\.(mp4|mkv|webm|mov)(\?|$)", src_low):
+            try:
+                p_hdrs = {"User-Agent": random.choice(UA_POOL), "Accept": "*/*", "Range": "bytes=0-63"}
+                if msm_relay_key and "/api/" in src_low:
+                    p_hdrs["X-MSM-Relay-Key"] = msm_relay_key
+                async with http.get(source_url, headers=p_hdrs, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=15)) as pr:
+                    ct = (pr.headers.get("Content-Type") or "").lower()
+                    head_b = await pr.content.read(64)
+                    if "mpegurl" in ct or head_b.lstrip().startswith(b"#EXTM3U"):
+                        is_hls = True
+            except Exception:
+                pass
+
         if is_hls:
-            mp4_path, chosen_q = await download_hls_to_mp4(http, source_url, quality, work_dir, proxy_base=proxy_base, start_hint=start_hint)
+            mp4_path, chosen_q = await download_hls_to_mp4(
+                http,
+                source_url,
+                quality,
+                work_dir,
+                proxy_base=proxy_base,
+                start_hint=start_hint,
+                relay_key=msm_relay_key,
+            )
         else:
             mp4_path = await download_direct_to_mp4(http, source_url, work_dir)
             chosen_q = quality
