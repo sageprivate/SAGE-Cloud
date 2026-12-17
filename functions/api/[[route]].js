@@ -181,7 +181,8 @@ export async function onRequest(context) {
     const activeLock = await env.DB.prepare(
       `SELECT lock_key, title, actor, expires_at FROM upload_locks WHERE lock_key = ? AND expires_at > ? LIMIT 1`
     ).bind(lockKey, now).first();
-    if (activeLock) {
+    const canClaimDispatch = Boolean(body.claim_dispatch) && activeLock && activeLock.actor === "dispatched";
+    if (activeLock && !canClaimDispatch) {
       return jsonRes({
         ok: true,
         acquired: false,
@@ -190,14 +191,15 @@ export async function onRequest(context) {
       });
     }
 
-    // 3. Acquire 35-minute lease
+    // 3. Acquire (or claim dispatched) 35-minute lease
     const expiresAt = now + LOCK_TTL_MS;
+    const lockActor = body.claim_dispatch ? "running" : (auth.actor || "running");
     await env.DB.prepare(
       `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at)
        VALUES (?, ?, ?, ?, ?)`
-    ).bind(lockKey, title, auth.actor, expiresAt, now).run();
+    ).bind(lockKey, title, lockActor, expiresAt, now).run();
 
-    return jsonRes({ ok: true, acquired: true, lock_key: lockKey, expires_at: expiresAt });
+    return jsonRes({ ok: true, acquired: true, claimed: canClaimDispatch, lock_key: lockKey, expires_at: expiresAt });
   }
 
   if (route === "lock/release" && request.method === "POST") {
@@ -378,10 +380,10 @@ export async function onRequest(context) {
         });
       }
 
-      // Reserve lock immediately so double-clicks / overlapping crons cannot double-dispatch!
+      // Reserve 5-min pending dispatch lock (claimed & upgraded to "running" as soon as GitHub runner boots)
       await env.DB.prepare(
         `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
-      ).bind(extKey, title, auth.actor, now + LOCK_TTL_MS, now).run().catch(() => {});
+      ).bind(extKey, title, "dispatched", now + 5 * 60 * 1000, now).run().catch(() => {});
     }
 
     const ghUrl = `https://api.github.com/repos/${repo}/actions/workflows/sage-uploader.yml/dispatches`;
