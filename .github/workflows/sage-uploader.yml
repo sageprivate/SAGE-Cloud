@@ -51,19 +51,35 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Checkout repository
+      - name: Checkout Uploader Script
         uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/
 
       - name: Setup Python 3.11
+        id: py
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install MTProto Turbo Dependencies
+      - name: Restore Pre-Built MTProto Venv Cache
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sage-venv
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v2
+
+      - name: Install MTProto Turbo Dependencies (Cached)
         run: |
-          python -m pip install --upgrade pip
-          pip install telethon cryptg aiohttp cryptography
-          which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
+            python -m venv /tmp/sage-venv
+            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q \
+              telethon cryptg aiohttp cryptography
+          else
+            echo "MTProto Turbo venv restored from cache (~2s)!"
+          fi
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
       - name: Run S.A.G.E Cloud MTProto Engine
         env:
@@ -83,4 +99,4 @@ jobs:
           EXT_VIDEO_ID: ${{ github.event.inputs.video_id }}
           EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
-        run: python scripts/sage_mtproto_upload.py
+        run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py
