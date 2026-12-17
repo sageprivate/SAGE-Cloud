@@ -2,17 +2,23 @@ import {
   CORS_HEADERS,
   buildExtKey,
   ensureSchema,
-  hasScope,
   jsonRes,
-  purgeVideoMetaCache,
+  metaCacheRequest,
   randomHex,
   sha256Hex,
   timingSafeEqual,
   verifyAuth,
 } from "../_lib/db.js";
 
-const LOCK_TTL_MS = 35 * 60 * 1000; // 35 min upload lease
-const MIN_LOCK_TTL_MS = 60 * 1000;  // 1 min minimum lease
+const LOCK_TTL_MS = 35 * 60 * 1000;
+
+function cleanRepo(raw) {
+  return String(raw || "")
+    .trim()
+    .replace(/^https?:\/\/github\.com\//i, "")
+    .replace(/\.git$/i, "")
+    .replace(/^\/+|\/+$/g, "");
+}
 
 export async function onRequest(context) {
   const { request, env, params } = context;
@@ -59,26 +65,89 @@ export async function onRequest(context) {
 
   if (route === "me" && request.method === "GET") {
     const auth = await verifyAuth(request, env, waitUntil);
-    const repo = String(env.GITHUB_REPO || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+    const repo = cleanRepo(env.GITHUB_REPO);
     return jsonRes({
       ok: true,
+      version: "4.0-edge-cdn",
       authenticated: auth.ok,
       isAdmin: auth.isAdmin,
       actor: auth.ok ? auth.actor : "",
       githubReady: Boolean(env.GITHUB_PAT && repo),
+      botReady: Boolean(env.BOT_TOKEN),
       repo: auth.isAdmin ? repo : "",
     });
   }
 
-  // --- ALL ROUTES BELOW REQUIRE AUTH (ADMIN KEY OR GENERATED sgk_ API KEY) ---
   const auth = await verifyAuth(request, env, waitUntil);
   if (!auth.ok) {
     return jsonRes({ ok: false, error: "Unauthorized — valid SAGE_ADMIN_KEY or API key required." }, 401);
   }
 
-  // =========================================================================
-  // ADMIN-ONLY: API KEY GENERATOR & REVOCATION (/api/keys)
-  // =========================================================================
+  // --- ADMIN-ONLY: ACTIVE UPLOAD LOCKS MANAGER (/api/locks) ---
+  if (route === "locks" && request.method === "GET") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const now = Date.now();
+    await env.DB.prepare(`DELETE FROM upload_locks WHERE expires_at < ?`).bind(now).run().catch(() => {});
+    const res = await env.DB.prepare(
+      `SELECT lock_key, title, actor, expires_at, created_at FROM upload_locks ORDER BY created_at DESC LIMIT 50`
+    ).all();
+    return jsonRes({ ok: true, locks: res.results || [] });
+  }
+
+  if (route === "locks" && request.method === "DELETE") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const keyParam = (url.searchParams.get("key") || "").trim();
+    if (keyParam) {
+      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(keyParam).run();
+      return jsonRes({ ok: true, cleared: keyParam });
+    }
+    await env.DB.prepare(`DELETE FROM upload_locks`).run();
+    return jsonRes({ ok: true, cleared: "all" });
+  }
+
+  // --- ADMIN-ONLY: 1-CLICK TRIGGER AUTO-ARCHIVER (/api/trigger-archiver) ---
+  if (route === "trigger-archiver" && request.method === "POST") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const pat = (env.GITHUB_PAT || "").trim();
+    const repo = cleanRepo(env.GITHUB_REPO);
+    const branch = (env.GITHUB_BRANCH || "main").trim();
+    if (!pat || !repo) {
+      return jsonRes({ ok: false, error: "GITHUB_PAT ya GITHUB_REPO set nahi hai." }, 500);
+    }
+    const body = await request.json().catch(() => ({}));
+    const ghRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/sage-auto-archiver.yml/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "SAGE-Cloud-Worker/4.0",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ref: branch,
+          inputs: {
+            batch_ids: String(body.batch_ids || "").trim(),
+            mode: String(body.mode || "dual"),
+            quality: String(body.quality || "480p"),
+            max_per_run: String(body.max_per_run || "3"),
+          },
+        }),
+      }
+    );
+    if (ghRes.status === 204) {
+      return jsonRes({
+        ok: true,
+        queued: true,
+        actionsUrl: `https://github.com/${repo}/actions/workflows/sage-auto-archiver.yml`,
+      });
+    }
+    const errText = await ghRes.text();
+    return jsonRes({ ok: false, error: `GitHub API (${ghRes.status}): ${errText}` }, ghRes.status);
+  }
+
+  // --- ADMIN-ONLY: API KEY GENERATOR & REVOCATION (/api/keys) ---
   if (route === "keys" && request.method === "GET") {
     if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
     const res = await env.DB.prepare(
@@ -110,7 +179,7 @@ export async function onRequest(context) {
       label,
       scopes,
       key_prefix: keyPrefix,
-      api_key: rawKey, // Shown ONCE to admin!
+      api_key: rawKey,
       created_at: now,
     });
   }
@@ -122,11 +191,8 @@ export async function onRequest(context) {
     return jsonRes({ ok: true, revoked: id });
   }
 
-  // =========================================================================
-  // ZERO-DUPLICATE CHECK (/api/check-hash?hash=...&ext_key=...)
-  // =========================================================================
+  // --- ZERO-DUPLICATE CHECK (/api/check-hash) ---
   if (route === "check-hash" && request.method === "GET") {
-    if (!hasScope(auth, "read")) return jsonRes({ ok: false, error: "API key missing 'read' scope." }, 403);
     const hash = (url.searchParams.get("hash") || "").trim();
     const extKey = (url.searchParams.get("ext_key") || "").trim();
     let row = null;
@@ -153,27 +219,16 @@ export async function onRequest(context) {
     });
   }
 
-  // =========================================================================
-  // ATOMIC UPLOAD & SESSION LOCKS (/api/lock/acquire & /api/lock/release)
-  // =========================================================================
+  // --- ATOMIC UPLOAD LOCKS (/api/lock/acquire & /api/lock/release) ---
   if (route === "lock/acquire" && request.method === "POST") {
-    if (!hasScope(auth, "upload")) return jsonRes({ ok: false, error: "API key missing 'upload' scope." }, 403);
     const body = await request.json().catch(() => ({}));
     const lockKey = String(body.lock_key || "").trim().slice(0, 160);
     const title = String(body.title || "").trim().slice(0, 140);
-    const owner = String(body.owner || "").trim().slice(0, 80);
     if (!lockKey) return jsonRes({ ok: false, error: "Missing lock_key" }, 400);
 
-    const reqTtl = Number(body.ttl_ms);
-    const ttlMs = Number.isFinite(reqTtl) && reqTtl > 0
-      ? Math.max(MIN_LOCK_TTL_MS, Math.min(LOCK_TTL_MS, reqTtl))
-      : LOCK_TTL_MS;
     const now = Date.now();
+    await env.DB.prepare(`DELETE FROM upload_locks WHERE expires_at < ?`).bind(now).run().catch(() => {});
 
-    // Clean expired locks atomically before checking/acquiring
-    await env.DB.prepare(`DELETE FROM upload_locks WHERE expires_at <= ?`).bind(now).run().catch(() => {});
-
-    // 1. Check if already uploaded in videos table!
     const existing = await env.DB.prepare(
       `SELECT id, title, file_size, duration, total_chunks, full_msg_id
        FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
@@ -188,77 +243,47 @@ export async function onRequest(context) {
       });
     }
 
-    // 2. Atomic INSERT OR IGNORE to prevent TOCTOU double-acquisition races
-    const expiresAt = now + ttlMs;
-    const lockActor = owner || (body.claim_dispatch ? "running" : (auth.actor || "running"));
-    const ins = await env.DB.prepare(
-      `INSERT OR IGNORE INTO upload_locks (lock_key, title, actor, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).bind(lockKey, title, lockActor, expiresAt, now).run();
-
-    if ((ins?.meta?.changes ?? 0) > 0) {
-      return jsonRes({ ok: true, acquired: true, claimed: false, lock_key: lockKey, expires_at: expiresAt });
-    }
-
-    // 3. Row already exists — check atomic claim of 'dispatched' reservation
-    if (body.claim_dispatch) {
-      const claimRes = await env.DB.prepare(
-        `UPDATE upload_locks SET title = ?, actor = ?, expires_at = ?, created_at = ?
-         WHERE lock_key = ? AND actor = 'dispatched'`
-      ).bind(title, lockActor, expiresAt, now, lockKey).run();
-      if ((claimRes?.meta?.changes ?? 0) > 0) {
-        return jsonRes({ ok: true, acquired: true, claimed: true, lock_key: lockKey, expires_at: expiresAt });
-      }
-    }
-
-    // 4. Re-entrant lease renewal if the same owner already holds this lock
-    if (owner) {
-      const renewRes = await env.DB.prepare(
-        `UPDATE upload_locks SET expires_at = ? WHERE lock_key = ? AND actor = ?`
-      ).bind(expiresAt, lockKey, owner).run();
-      if ((renewRes?.meta?.changes ?? 0) > 0) {
-        return jsonRes({ ok: true, acquired: true, renewed: true, lock_key: lockKey, expires_at: expiresAt });
-      }
-    }
-
     const activeLock = await env.DB.prepare(
       `SELECT lock_key, title, actor, expires_at FROM upload_locks WHERE lock_key = ? AND expires_at > ? LIMIT 1`
     ).bind(lockKey, now).first();
+    const canClaimDispatch = Boolean(body.claim_dispatch) && activeLock && activeLock.actor === "dispatched";
+    if (activeLock && !canClaimDispatch) {
+      return jsonRes({
+        ok: true,
+        acquired: false,
+        inProgress: true,
+        lock: activeLock,
+      });
+    }
 
-    return jsonRes({
-      ok: true,
-      acquired: false,
-      inProgress: true,
-      lock: activeLock || { lock_key: lockKey, actor: "busy" },
-    });
+    const expiresAt = now + LOCK_TTL_MS;
+    const lockActor = body.claim_dispatch ? "running" : (auth.actor || "running");
+    await env.DB.prepare(
+      `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).bind(lockKey, title, lockActor, expiresAt, now).run();
+
+    return jsonRes({ ok: true, acquired: true, claimed: canClaimDispatch, lock_key: lockKey, expires_at: expiresAt });
   }
 
   if (route === "lock/release" && request.method === "POST") {
-    if (!hasScope(auth, "upload")) return jsonRes({ ok: false, error: "API key missing 'upload' scope." }, 403);
     const body = await request.json().catch(() => ({}));
     const lockKey = String(body.lock_key || "").trim().slice(0, 160);
-    const owner = String(body.owner || "").trim().slice(0, 80);
     if (lockKey) {
-      if (owner) {
-        await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ? AND actor = ?`).bind(lockKey, owner).run().catch(() => {});
-      } else {
-        await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(lockKey).run().catch(() => {});
-      }
+      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(lockKey).run().catch(() => {});
     }
     return jsonRes({ ok: true, released: lockKey });
   }
 
-  // =========================================================================
-  // REGISTER UPLOADED VIDEO + CHUNKS (/api/register)
-  // =========================================================================
+  // --- REGISTER UPLOADED VIDEO + CHUNKS (/api/register) ---
   if (route === "register" && request.method === "POST") {
-    if (!hasScope(auth, "upload")) return jsonRes({ ok: false, error: "API key missing 'upload' scope." }, 403);
     const body = await request.json().catch(() => null);
     if (!body || !body.id || !body.title) {
       return jsonRes({ ok: false, error: "Missing id or title" }, 400);
     }
     const chunks = Array.isArray(body.chunks) ? body.chunks : [];
     const extKey = buildExtKey(body.batch_id, body.video_id, body.ext_key);
+    const vidId = String(body.id);
 
     const stmts = [
       env.DB.prepare(
@@ -266,7 +291,7 @@ export async function onRequest(context) {
          (id, title, file_size, duration, width, height, sha256, mode, total_chunks, full_msg_id, full_channel_id, source_tag, ext_key, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).bind(
-        String(body.id),
+        vidId,
         String(body.title),
         Number(body.file_size || 0),
         Number(body.duration || 0),
@@ -289,7 +314,7 @@ export async function onRequest(context) {
           `INSERT OR REPLACE INTO chunks (video_id, chunk_index, bot_file_id, msg_id, byte_start, byte_end, chunk_size)
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).bind(
-          String(body.id),
+          vidId,
           Number(c.chunk_index),
           String(c.bot_file_id),
           c.msg_id ? Number(c.msg_id) : null,
@@ -308,50 +333,82 @@ export async function onRequest(context) {
       await env.DB.batch(stmts.slice(i, i + 40));
     }
 
-    await purgeVideoMetaCache(String(body.id));
+    const purgeJob = caches.default.delete(metaCacheRequest(vidId)).catch(() => {});
+    if (typeof waitUntil === "function") waitUntil(purgeJob);
 
     return jsonRes({
       ok: true,
-      id: body.id,
+      id: vidId,
       ext_key: extKey || null,
       urls: chunks.length
-        ? { stream: `${origin}/v/${body.id}.mp4`, download: `${origin}/v/${body.id}.mp4?dl=1` }
+        ? { stream: `${origin}/v/${vidId}.mp4`, download: `${origin}/v/${vidId}.mp4?dl=1` }
         : null,
     });
   }
 
-  // =========================================================================
-  // LIST / SEARCH VIDEOS (/api/videos)
-  // =========================================================================
+  // --- LIST / SEARCH / FILTER / PAGINATE VIDEOS (/api/videos) ---
   if (route === "videos" && request.method === "GET") {
-    if (!hasScope(auth, "read")) return jsonRes({ ok: false, error: "API key missing 'read' scope." }, 403);
     const q = (url.searchParams.get("q") || "").trim();
-    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 50)));
-    let rows;
-    if (q) {
-      rows = await env.DB.prepare(
-        `SELECT * FROM videos WHERE title LIKE ? OR source_tag LIKE ? OR ext_key LIKE ? OR id LIKE ? ORDER BY created_at DESC LIMIT ?`
-      ).bind(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`, limit).all();
-    } else {
-      rows = await env.DB.prepare(
-        `SELECT * FROM videos ORDER BY created_at DESC LIMIT ?`
-      ).bind(limit).all();
-    }
-    const stats = await env.DB.prepare(
-      `SELECT COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS total_bytes FROM videos`
-    ).first();
+    const modeFilter = (url.searchParams.get("mode") || "").trim().toLowerCase();
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 40)));
+    const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
 
-    const items = (rows.results || []).map((v) => ({
+    const where = [];
+    const binds = [];
+    if (q) {
+      where.push(`(title LIKE ? OR source_tag LIKE ? OR ext_key LIKE ? OR id LIKE ?)`);
+      binds.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+    }
+    if (["dual", "chunks_only", "full_only"].includes(modeFilter)) {
+      where.push(`mode = ?`);
+      binds.push(modeFilter);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
+    const [rows, stats, locksCount] = await Promise.all([
+      env.DB.prepare(
+        `SELECT * FROM videos ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+      ).bind(...binds, limit + 1, offset).all(),
+      env.DB.prepare(
+        `SELECT COUNT(*) AS count, COALESCE(SUM(file_size), 0) AS total_bytes, COALESCE(SUM(total_chunks), 0) AS total_chunks FROM videos`
+      ).first(),
+      env.DB.prepare(
+        `SELECT COUNT(*) AS active_locks FROM upload_locks WHERE expires_at > ?`
+      ).bind(Date.now()).first().catch(() => ({ active_locks: 0 })),
+    ]);
+
+    const rawList = rows.results || [];
+    const hasMore = rawList.length > limit;
+    const sliced = hasMore ? rawList.slice(0, limit) : rawList;
+
+    const items = sliced.map((v) => ({
       ...v,
       stream_url: v.total_chunks > 0 ? `${origin}/v/${v.id}.mp4` : null,
       download_url: v.total_chunks > 0 ? `${origin}/v/${v.id}.mp4?dl=1` : null,
     }));
-    return jsonRes({ ok: true, stats, videos: items });
+    return jsonRes({
+      ok: true,
+      stats: { ...(stats || { count: 0, total_bytes: 0, total_chunks: 0 }), active_locks: locksCount?.active_locks || 0 },
+      hasMore,
+      nextOffset: hasMore ? offset + limit : null,
+      videos: items,
+    });
   }
 
-  // =========================================================================
-  // DELETE VIDEO METADATA (Admin-Only)
-  // =========================================================================
+  // --- RENAME VIDEO TITLE (Admin-Only PATCH /api/videos/:id) ---
+  if (pathParts[0] === "videos" && pathParts[1] && request.method === "PATCH") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
+    const id = pathParts[1];
+    const body = await request.json().catch(() => ({}));
+    const newTitle = String(body.title || "").trim().slice(0, 140);
+    if (!newTitle) return jsonRes({ ok: false, error: "Title cannot be empty." }, 400);
+    await env.DB.prepare(`UPDATE videos SET title = ? WHERE id = ?`).bind(newTitle, id).run();
+    const purgeJob = caches.default.delete(metaCacheRequest(id)).catch(() => {});
+    if (typeof waitUntil === "function") waitUntil(purgeJob);
+    return jsonRes({ ok: true, id, title: newTitle });
+  }
+
+  // --- DELETE VIDEO METADATA + PURGE EDGE CACHE (Admin-Only) ---
   if (pathParts[0] === "videos" && pathParts[1] && request.method === "DELETE") {
     if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
     const id = pathParts[1];
@@ -359,18 +416,15 @@ export async function onRequest(context) {
       env.DB.prepare(`DELETE FROM chunks WHERE video_id = ?`).bind(id),
       env.DB.prepare(`DELETE FROM videos WHERE id = ?`).bind(id),
     ]);
-    await purgeVideoMetaCache(String(id));
+    const purgeJob = caches.default.delete(metaCacheRequest(id)).catch(() => {});
+    if (typeof waitUntil === "function") waitUntil(purgeJob);
     return jsonRes({ ok: true, deleted: id });
   }
 
-  // =========================================================================
-  // DISPATCH GITHUB ACTIONS MTPROTO UPLOAD (/api/dispatch)
-  // Works for Admin Dashboard AND external apps (MSM Study) using sgk_ API Key!
-  // =========================================================================
+  // --- DISPATCH GITHUB ACTIONS TURBO UPLOAD (/api/dispatch) ---
   if (route === "dispatch" && request.method === "POST") {
-    if (!hasScope(auth, "upload")) return jsonRes({ ok: false, error: "API key missing 'upload' scope." }, 403);
     const pat = (env.GITHUB_PAT || "").trim();
-    const repo = (env.GITHUB_REPO || "").trim().replace(/^https?:\/\/github\.com\//i, "").replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+    const repo = cleanRepo(env.GITHUB_REPO);
     const branch = (env.GITHUB_BRANCH || "main").trim();
     if (!pat || !repo) {
       return jsonRes({ ok: false, error: "GITHUB_PAT ya GITHUB_REPO Cloudflare env vars mein set nahi hai." }, 500);
@@ -391,12 +445,8 @@ export async function onRequest(context) {
     const forceReupload = body.force === true;
     const extKey = buildExtKey(batchId, videoId, body.ext_key);
 
-    // Zero-Duplicate Guard BEFORE triggering GitHub Actions (atomic reservation)
-    let reservedDispatchLock = false;
     if (extKey && !forceReupload) {
       const now = Date.now();
-      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ? AND expires_at <= ?`).bind(extKey, now).run().catch(() => {});
-
       const existing = await env.DB.prepare(
         `SELECT id, title, file_size, total_chunks, full_msg_id FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
       ).bind(extKey).first();
@@ -412,11 +462,10 @@ export async function onRequest(context) {
         });
       }
 
-      // Atomic 5-min pending dispatch lock (claimed & upgraded as soon as GitHub runner boots)
-      const ins = await env.DB.prepare(
-        `INSERT OR IGNORE INTO upload_locks (lock_key, title, actor, expires_at, created_at) VALUES (?, ?, 'dispatched', ?, ?)`
-      ).bind(extKey, title, now + 5 * 60 * 1000, now).run();
-      if ((ins?.meta?.changes ?? 0) === 0) {
+      const activeLock = await env.DB.prepare(
+        `SELECT lock_key, expires_at FROM upload_locks WHERE lock_key = ? AND expires_at > ? LIMIT 1`
+      ).bind(extKey, now).first();
+      if (activeLock) {
         return jsonRes({
           ok: true,
           queued: false,
@@ -426,7 +475,10 @@ export async function onRequest(context) {
           actionsUrl: `https://github.com/${repo}/actions/workflows/sage-uploader.yml`,
         });
       }
-      reservedDispatchLock = true;
+
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
+      ).bind(extKey, title, "dispatched", now + 5 * 60 * 1000, now).run().catch(() => {});
     }
 
     const ghUrl = `https://api.github.com/repos/${repo}/actions/workflows/sage-uploader.yml/dispatches`;
@@ -435,7 +487,7 @@ export async function onRequest(context) {
       headers: {
         Authorization: `Bearer ${pat}`,
         Accept: "application/vnd.github+json",
-        "User-Agent": "SAGE-Cloud-Worker",
+        "User-Agent": "SAGE-Cloud-Worker/4.0",
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
@@ -463,9 +515,8 @@ export async function onRequest(context) {
       });
     }
 
-    // Dispatch failed -> release only our pending dispatch reservation
-    if (extKey && reservedDispatchLock) {
-      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ? AND actor = 'dispatched'`).bind(extKey).run().catch(() => {});
+    if (extKey) {
+      await env.DB.prepare(`DELETE FROM upload_locks WHERE lock_key = ?`).bind(extKey).run().catch(() => {});
     }
     const errText = await ghRes.text();
     return jsonRes({ ok: false, error: `GitHub API (${ghRes.status}): ${errText}` }, ghRes.status);
