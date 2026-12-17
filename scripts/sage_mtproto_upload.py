@@ -385,9 +385,9 @@ async def download_hls_to_mp4(
         log(f"[Info] CloudFront signature remaining: {(exp_sec - time.time()) / 60:.1f} min")
 
     parsed_src = urlparse(url)
-    is_relay_fetch = "/api/fetch" in parsed_src.path.lower() or "/proxy/" in parsed_src.path.lower()
+    is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
     relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
-    eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if relay_host else "")
+    eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
     fetcher = AdaptiveFetcher(
         session,
         sig,
@@ -1089,10 +1089,19 @@ async def run_upload_job(
                 log(f"[Warn] Lock check skipped ({e}); continuing safely...")
 
         # --- DOWNLOAD & BUILD SEEKABLE MP4 ---
+        # Auto-reroute raw upstream /api/fetch URLs through MSM_ORIGIN/g/relay-fetch (guaranteed auth, 0x 403!)
+        msm_origin_env = (cfg.get("msm_origin") or "").strip().rstrip("/")
+        if "/api/fetch" in source_url.lower() and msm_origin_env and msm_relay_key:
+            p_raw = urlparse(source_url)
+            if p_raw.query and p_raw.netloc.lower() != urlparse(msm_origin_env).netloc.lower():
+                source_url = f"{msm_origin_env}/g/relay-fetch?{p_raw.query}"
+                log("[Relay Bridge] Routed /api/fetch through MSM Study /g/relay-fetch ✓")
+
         src_low = source_url.lower()
         is_hls = (
             ".m3u8" in src_low
             or "m3u8" in src_low
+            or "/g/relay-fetch" in src_low
             or "/api/fetch" in src_low
             or "/g/fetch" in src_low
         )
@@ -1298,6 +1307,7 @@ async def main():
         "full_channel": os.environ.get("FULL_VIDEO_CHANNEL_ID", ""),
         "sage_url": os.environ.get("SAGE_CLOUD_URL", ""),
         "sage_key": os.environ.get("SAGE_ADMIN_KEY", ""),
+        "msm_origin": os.environ.get("MSM_ORIGIN", ""),
         "msm_relay_key": os.environ.get("MSM_RELAY_KEY", ""),
         "source_url": os.environ["SOURCE_URL"],
         "title": os.environ.get("VIDEO_TITLE", "SAGE Lecture"),
