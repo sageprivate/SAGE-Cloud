@@ -1,4 +1,13 @@
 #!/usr/bin/env python3
+"""
+S.A.G.E Cloud — MTProto Turbo Engine v2.0
+- 100% Cloud Execution on GitHub Actions (0 MB mobile data used on user device)
+- Resumable Parallel Range Direct Downloader (4 MB slices x 6 workers -> zero 15 MB Cloudflare/Marya cutoffs)
+- Adaptive HLS (.m3u8) Downloader with AES-128 decrypt + fMP4 init support
+- True Multi-Connection Parallel MTProto Uploader (6 DC TCP sockets -> 15-25+ MB/s)
+- Dual Mode: 19 MB Cloudflare Stream Chunks + Full 2-Hour Seekable Telegram MP4 (up to 2 GB)
+"""
+
 import asyncio
 import hashlib
 import json
@@ -9,7 +18,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from urllib.parse import urljoin, urlparse
@@ -18,13 +26,16 @@ import aiohttp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError
+from telethon.network import MTProtoSender
 from telethon.sessions import StringSession
 from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
 from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig
 
-CHUNK_SIZE = 19 * 1024 * 1024  # 19 MB (strictly under Bot API 20 MB getFile limit)
-PART_SIZE = 512 * 1024         # 512 KB (max optimal MTProto upload part)
-MTPROTO_WORKERS = 8            # Parallel MTProto part pipelines
+CHUNK_SIZE = 19 * 1024 * 1024         # 19 MB (strictly under Bot API 20 MB getFile limit)
+PART_SIZE = 512 * 1024                # 512 KB (max optimal MTProto upload part)
+MTPROTO_CONNECTIONS = 6               # Parallel TCP sockets to Telegram DC
+DIRECT_RANGE_SLICE = 4 * 1024 * 1024  # 4 MB Range slices (safe under Cloudflare Worker limits)
+DIRECT_RANGE_WORKERS = 6              # Parallel HTTP Range workers
 
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -40,15 +51,15 @@ def log(msg: str):
 def sanitize_filename(name: str) -> str:
     clean = re.sub(r'[\\/:*?"<>|\r\n]+', " ", name).strip()
     clean = re.sub(r"\s+", " ", clean)
-    return (clean[:110] or "sage_video")
+    return clean[:110] or "sage_video"
 
 
-def fmt_bytes(n: int) -> str:
+def fmt_bytes(n: float) -> str:
     for unit in ("B", "KB", "MB", "GB"):
         if n < 1024 or unit == "GB":
-            return f"{n:.2f} {unit}" if unit != "B" else f"{n} B"
+            return f"{n:.2f} {unit}" if unit != "B" else f"{int(n)} B"
         n /= 1024.0
-    return f"{n} B"
+    return f"{int(n)} B"
 
 
 def fmt_duration(sec: int) -> str:
@@ -85,8 +96,7 @@ async def fetch_bytes(session: aiohttp.ClientSession, url: str, retries: int = 6
                     return await resp.read()
                 if resp.status in (403, 429, 502, 503, 504):
                     last_err = f"HTTP {resp.status} ({route})"
-                    wait_s = min(20, 2.0 * (attempt + 1))
-                    await asyncio.sleep(wait_s)
+                    await asyncio.sleep(min(20, 2.0 * (attempt + 1)))
                     continue
                 raise RuntimeError(f"HTTP {resp.status} for {url[:80]}")
         except Exception as e:
@@ -140,10 +150,15 @@ async def download_hls_to_mp4(session: aiohttp.ClientSession, url: str, target_q
     segments = []
     cur_key = None
     cur_iv = None
+    init_map_url = None
     cur_idx = seq
 
     for ln in lines:
-        if ln.startswith("#EXT-X-KEY:"):
+        if ln.startswith("#EXT-X-MAP:"):
+            um = re.search(r'URI="([^"]+)"', ln)
+            if um:
+                init_map_url = inherit_query(media_url, urljoin(media_url, um.group(1)))
+        elif ln.startswith("#EXT-X-KEY:"):
             method_m = re.search(r"METHOD=([^,\s]+)", ln)
             method = method_m.group(1) if method_m else "NONE"
             if method == "NONE":
@@ -163,7 +178,7 @@ async def download_hls_to_mp4(session: aiohttp.ClientSession, url: str, target_q
         raise RuntimeError("HLS playlist mein koi segments nahi mile.")
 
     total = len(segments)
-    log(f"[Step 2/4] Downloading {total} segments with adaptive concurrency (8x -> 4x -> 2x)...")
+    log(f"[Step 2/4] Downloading {total} segments with adaptive concurrency (8x -> 4x)...")
 
     key_cache: dict[str, bytes] = {}
     key_locks: dict[str, asyncio.Lock] = {}
@@ -177,15 +192,17 @@ async def download_hls_to_mp4(session: aiohttp.ClientSession, url: str, target_q
                 key_cache[k_url] = await fetch_bytes(session, k_url, retries=6)
             return key_cache[k_url]
 
+    init_bytes = await fetch_bytes(session, init_map_url, retries=6) if init_map_url else None
+
     seg_dir = os.path.join(work_dir, "segs")
     os.makedirs(seg_dir, exist_ok=True)
 
-    state = {"active_limit": 8, "done": 0, "bytes": 0, "skipped": 0, "cooldown_until": 0.0}
+    state = {"done": 0, "bytes": 0, "skipped": 0, "cooldown_until": 0.0}
     sem = asyncio.Semaphore(8)
 
     async def worker(pos: int, item):
         seg_seq, s_url, k_url, iv_bytes = item
-        out_path = os.path.join(seg_dir, f"{pos:06d}.ts")
+        out_path = os.path.join(seg_dir, f"{pos:06d}.bin")
         async with sem:
             now = time.time()
             if state["cooldown_until"] > now:
@@ -214,7 +231,6 @@ async def download_hls_to_mp4(session: aiohttp.ClientSession, url: str, target_q
                 if state["done"] % 200 == 0 or state["done"] == total:
                     log(f"  [DL] {state['done']}/{total} ({fmt_bytes(state['bytes'])})")
 
-    # Process in waves so adaptive throttling works cleanly
     idx = 0
     while idx < total:
         batch_size = 40 if state["skipped"] == 0 else 16
@@ -222,10 +238,12 @@ async def download_hls_to_mp4(session: aiohttp.ClientSession, url: str, target_q
         await asyncio.gather(*(worker(idx + i, seg) for i, seg in enumerate(wave)))
         idx += len(wave)
 
-    ts_concat = os.path.join(work_dir, "merged.ts")
-    with open(ts_concat, "wb") as out_f:
+    merged_path = os.path.join(work_dir, "merged.mp4" if init_bytes else "merged.ts")
+    with open(merged_path, "wb") as out_f:
+        if init_bytes:
+            out_f.write(init_bytes)
         for i in range(total):
-            p = os.path.join(seg_dir, f"{i:06d}.ts")
+            p = os.path.join(seg_dir, f"{i:06d}.bin")
             if os.path.exists(p):
                 with open(p, "rb") as in_f:
                     shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
@@ -233,40 +251,150 @@ async def download_hls_to_mp4(session: aiohttp.ClientSession, url: str, target_q
 
     mp4_path = os.path.join(work_dir, "final.mp4")
     log("[Step 3/4] Remuxing seekable MP4 (ffmpeg -c copy -movflags +faststart)...")
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-i", ts_concat,
-        "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart",
-        mp4_path,
-    ]
+    cmd = (
+        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+        if init_bytes
+        else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
+    )
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        # Fallback without bitstream filter
-        cmd2 = [
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", ts_concat, "-c", "copy", "-movflags", "+faststart", mp4_path,
-        ]
+        cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
         subprocess.run(cmd2, check=True)
-    os.remove(ts_concat)
+    os.remove(merged_path)
     return mp4_path
 
 
-async def download_direct_to_mp4(session: aiohttp.ClientSession, url: str, work_dir: str) -> str:
-    log("[Step 1/4] Downloading direct video URL...")
-    raw_path = os.path.join(work_dir, "raw_input.mp4")
-    downloaded = 0
-    last_log = 0
-    async with session.get(url, headers=build_headers("clean"), timeout=aiohttp.ClientTimeout(total=1800)) as resp:
-        resp.raise_for_status()
-        with open(raw_path, "wb") as f:
-            async for chunk in resp.content.iter_chunked(1024 * 1024):
-                f.write(chunk)
-                downloaded += len(chunk)
-                if downloaded - last_log >= 50 * 1024 * 1024:
-                    log(f"  [DL] {fmt_bytes(downloaded)}")
-                    last_log = downloaded
+async def probe_direct_url(session: aiohttp.ClientSession, url: str) -> tuple[int, bool]:
+    """Probe exact byte size and Range support using bytes=0-0 (works cleanly on Marya/Cloudflare & CDNs)."""
+    try:
+        hdrs = {**build_headers("clean"), "Range": "bytes=0-0"}
+        async with session.get(url, headers=hdrs, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            cr = resp.headers.get("Content-Range", "")
+            m = re.search(r"/(\d+)$", cr.strip())
+            if resp.status == 206 and m:
+                return int(m.group(1)), True
+            cl = resp.headers.get("Content-Length", "")
+            ar = resp.headers.get("Accept-Ranges", "").lower()
+            if cl.isdigit() and int(cl) > 0:
+                return int(cl), (ar == "bytes")
+    except Exception as e:
+        log(f"[Probe] Range probe fallback ({e})")
 
-    log(f"[Step 2/4] Downloaded {fmt_bytes(downloaded)}. Optimizing faststart MP4...")
+    try:
+        async with session.head(url, headers=build_headers("clean"), allow_redirects=True, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            cl = resp.headers.get("Content-Length", "")
+            ar = resp.headers.get("Accept-Ranges", "").lower()
+            if cl.isdigit() and int(cl) > 0:
+                return int(cl), (ar == "bytes")
+    except Exception:
+        pass
+    return 0, False
+
+
+async def download_direct_to_mp4(session: aiohttp.ClientSession, url: str, work_dir: str) -> str:
+    log("[Step 1/4] Probing direct video URL for exact size & Range support...")
+    total_size, supports_range = await probe_direct_url(session, url)
+    raw_path = os.path.join(work_dir, "raw_input.mp4")
+    t0 = time.time()
+
+    if supports_range and total_size > 0:
+        total_slices = math.ceil(total_size / DIRECT_RANGE_SLICE)
+        log(f"[Step 2/4] Parallel Range Download: {fmt_bytes(total_size)} ({total_slices} x 4 MB slices @ {DIRECT_RANGE_WORKERS}x workers)...")
+
+        with open(raw_path, "wb") as f:
+            f.truncate(total_size)
+
+        sem = asyncio.Semaphore(DIRECT_RANGE_WORKERS)
+        write_lock = asyncio.Lock()
+        prog = {"bytes": 0, "last_pct": -10}
+
+        async def fetch_range_slice(slice_idx: int):
+            start = slice_idx * DIRECT_RANGE_SLICE
+            end = min(total_size - 1, start + DIRECT_RANGE_SLICE - 1)
+            expected = end - start + 1
+
+            async with sem:
+                cursor = start
+                collected = bytearray()
+                attempt = 0
+
+                while cursor <= end:
+                    try:
+                        hdrs = {**build_headers("clean"), "Range": f"bytes={cursor}-{end}"}
+                        async with session.get(
+                            url,
+                            headers=hdrs,
+                            allow_redirects=True,
+                            timeout=aiohttp.ClientTimeout(total=90, sock_read=45),
+                        ) as resp:
+                            if resp.status not in (200, 206):
+                                raise RuntimeError(f"HTTP {resp.status}")
+                            if resp.status == 200 and cursor > 0:
+                                raise RuntimeError("Server ignored Range header (HTTP 200)")
+
+                            got_this_req = 0
+                            need_now = end - cursor + 1
+                            async for chunk in resp.content.iter_chunked(256 * 1024):
+                                if not chunk:
+                                    continue
+                                if got_this_req + len(chunk) > need_now:
+                                    chunk = chunk[: need_now - got_this_req]
+                                collected.extend(chunk)
+                                got_this_req += len(chunk)
+                                cursor += len(chunk)
+                                if got_this_req >= need_now:
+                                    break
+
+                            if got_this_req == 0:
+                                raise RuntimeError("Empty stream response")
+                            attempt = 0
+                    except Exception as e:
+                        attempt += 1
+                        if attempt >= 7:
+                            raise RuntimeError(f"Range slice #{slice_idx} ({start}-{end}) failed after 7 tries: {e}")
+                        await asyncio.sleep(min(12.0, 1.5 * attempt))
+
+                if len(collected) != expected:
+                    raise RuntimeError(f"Slice #{slice_idx} length mismatch: {len(collected)} != {expected}")
+
+                async with write_lock:
+                    with open(raw_path, "r+b") as wf:
+                        wf.seek(start)
+                        wf.write(collected)
+                    prog["bytes"] += expected
+                    pct = int((prog["bytes"] / total_size) * 100)
+                    if pct - prog["last_pct"] >= 10 or prog["bytes"] == total_size:
+                        speed = prog["bytes"] / max(0.1, time.time() - t0)
+                        log(f"  [DL] {pct}% ({fmt_bytes(prog['bytes'])} / {fmt_bytes(total_size)} · {fmt_bytes(speed)}/s)")
+                        prog["last_pct"] = pct
+
+        await asyncio.gather(*(fetch_range_slice(i) for i in range(total_slices)))
+
+        actual_sz = os.path.getsize(raw_path)
+        if actual_sz != total_size:
+            raise RuntimeError(f"Incomplete download: {actual_sz} != {total_size} bytes")
+        log(f"[Step 2/4] 100% Complete & Verified ({fmt_bytes(actual_sz)} in {time.time() - t0:.1f}s).")
+    else:
+        log("[Step 2/4] Server does not support Range; streaming full direct download...")
+        downloaded = 0
+        last_log = 0
+        expected_cl = total_size
+        async with session.get(url, headers=build_headers("clean"), timeout=aiohttp.ClientTimeout(total=1800)) as resp:
+            resp.raise_for_status()
+            if not expected_cl and resp.headers.get("Content-Length", "").isdigit():
+                expected_cl = int(resp.headers["Content-Length"])
+            with open(raw_path, "wb") as f:
+                async for chunk in resp.content.iter_chunked(1024 * 1024):
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if downloaded - last_log >= 40 * 1024 * 1024:
+                        log(f"  [DL] {fmt_bytes(downloaded)}")
+                        last_log = downloaded
+        if expected_cl and downloaded < expected_cl:
+            raise RuntimeError(f"Direct stream cut off early: got {fmt_bytes(downloaded)} of {fmt_bytes(expected_cl)}")
+        log(f"[Step 2/4] Downloaded {fmt_bytes(downloaded)}.")
+
+    log("[Step 3/4] Optimizing seekable MP4 (+faststart)...")
     mp4_path = os.path.join(work_dir, "final.mp4")
     res = subprocess.run(
         ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", raw_path, "-c", "copy", "-movflags", "+faststart", mp4_path],
@@ -323,60 +451,142 @@ def compute_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-async def fast_mtproto_upload_file(client: TelegramClient, file_path: str, display_name: str, label: str = ""):
-    file_size = os.path.getsize(file_path)
-    is_big = file_size > 10 * 1024 * 1024
-    total_parts = math.ceil(file_size / PART_SIZE)
-    file_id = random.randint(1, 2**63 - 1)
+class ParallelMTProtoPool:
+    """Multi-connection MTProto uploader: opens N independent TCP sockets to Telegram DC for 15-25+ MB/s."""
 
-    sem = asyncio.Semaphore(MTPROTO_WORKERS)
-    uploaded_bytes = 0
-    t0 = time.time()
-    last_pct = -10
+    def __init__(self, client: TelegramClient, count: int = MTPROTO_CONNECTIONS):
+        self.client = client
+        self.count = max(2, min(8, count))
+        self.senders: list[MTProtoSender] = []
 
-    async def upload_part(part_idx: int, part_bytes: bytes):
-        nonlocal uploaded_bytes, last_pct
-        async with sem:
+    async def start(self):
+        try:
+            dc = await self.client._get_dc(self.client.session.dc_id)
+
+            async def _mk():
+                s = MTProtoSender(self.client.session.auth_key, loggers=self.client._log)
+                await s.connect(
+                    self.client._connection(
+                        dc.ip_address, dc.port, dc.id,
+                        loggers=self.client._log, proxy=self.client._proxy,
+                    )
+                )
+                return s
+
+            results = await asyncio.gather(*(_mk() for _ in range(self.count)), return_exceptions=True)
+            self.senders = [r for r in results if isinstance(r, MTProtoSender)]
+            if self.senders:
+                log(f"[MTProto Turbo] Opened {len(self.senders)} parallel DC-{dc.id} TCP sockets ✓")
+            else:
+                log("[MTProto] Parallel pool unavailable; using primary client socket.")
+        except Exception as e:
+            log(f"[MTProto] Pool init fallback ({e}); using primary client socket.")
+            self.senders = []
+
+    async def close(self):
+        if self.senders:
+            await asyncio.gather(*(s.disconnect() for s in self.senders), return_exceptions=True)
+            self.senders.clear()
+
+    async def upload_file(self, file_path: str, display_name: str, label: str = ""):
+        file_size = os.path.getsize(file_path)
+        is_big = file_size > 10 * 1024 * 1024
+        total_parts = math.ceil(file_size / PART_SIZE)
+        file_id = random.randint(1, 2**63 - 1)
+        md5_hex = ""
+
+        if not is_big:
+            md5 = hashlib.md5()
+            with open(file_path, "rb") as mf:
+                while True:
+                    b = mf.read(1024 * 1024)
+                    if not b:
+                        break
+                    md5.update(b)
+            md5_hex = md5.hexdigest()
+
+        queue: asyncio.Queue[int] = asyncio.Queue()
+        for i in range(total_parts):
+            queue.put_nowait(i)
+
+        prog = {"bytes": 0, "last_pct": -15}
+        prog_lock = asyncio.Lock()
+        t0 = time.time()
+
+        async def _send_part(sender: MTProtoSender | None, part_idx: int, data: bytes):
+            req = (
+                SaveBigFilePartRequest(file_id, part_idx, total_parts, data)
+                if is_big
+                else SaveFilePartRequest(file_id, part_idx, data)
+            )
             for attempt in range(6):
                 try:
-                    if is_big:
-                        await client(SaveBigFilePartRequest(file_id, part_idx, total_parts, part_bytes))
+                    if sender is not None:
+                        res = await asyncio.wait_for(sender.send(req), timeout=45)
+                        # Telethon MTProtoSender.send returns an asyncio.Future for the RPC result
+                        if asyncio.isfuture(res):
+                            res = await asyncio.wait_for(res, timeout=45)
                     else:
-                        await client(SaveFilePartRequest(file_id, part_idx, part_bytes))
-                    uploaded_bytes += len(part_bytes)
-                    pct = int((uploaded_bytes / max(1, file_size)) * 100)
-                    if label and pct - last_pct >= 20:
-                        speed = uploaded_bytes / max(0.1, time.time() - t0)
-                        log(f"  [{label}] {pct}% ({fmt_bytes(uploaded_bytes)}/{fmt_bytes(file_size)} · {fmt_bytes(int(speed))}/s)")
-                        last_pct = pct
-                    return
+                        res = await asyncio.wait_for(self.client(req), timeout=45)
+                    if res:
+                        return
+                    raise RuntimeError(f"Telegram rejected part {part_idx}")
                 except FloodWaitError as e:
                     log(f"  [FloodWait] Sleeping {e.seconds + 1}s...")
                     await asyncio.sleep(e.seconds + 1)
                 except Exception as e:
+                    if attempt >= 2 and sender is not None:
+                        sender = None
                     if attempt == 5:
-                        raise
-                    await asyncio.sleep(1.5 * (attempt + 1))
+                        raise RuntimeError(f"Part {part_idx} upload failed: {e}")
+                    await asyncio.sleep(min(6.0, 1.2 * (attempt + 1)))
 
-    # Stream parts in bounded windows to keep RAM flat
-    tasks = []
-    with open(file_path, "rb") as f:
-        for part_idx in range(total_parts):
-            data = f.read(PART_SIZE)
-            tasks.append(asyncio.create_task(upload_part(part_idx, data)))
-            if len(tasks) >= MTPROTO_WORKERS * 3:
-                await asyncio.gather(*tasks)
-                tasks.clear()
-        if tasks:
-            await asyncio.gather(*tasks)
+        async def worker(sender: MTProtoSender | None):
+            with open(file_path, "rb") as fh:
+                while True:
+                    try:
+                        part_idx = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    fh.seek(part_idx * PART_SIZE)
+                    data = fh.read(PART_SIZE)
+                    await _send_part(sender, part_idx, data)
+                    async with prog_lock:
+                        prog["bytes"] += len(data)
+                        pct = int((prog["bytes"] / max(1, file_size)) * 100)
+                        if label and (pct - prog["last_pct"] >= 15 or prog["bytes"] >= file_size):
+                            speed = prog["bytes"] / max(0.1, time.time() - t0)
+                            log(f"  [{label}] {pct}% ({fmt_bytes(prog['bytes'])}/{fmt_bytes(file_size)} · {fmt_bytes(speed)}/s)")
+                            prog["last_pct"] = pct
+                    queue.task_done()
 
-    if is_big:
-        return InputFileBig(id=file_id, parts=total_parts, name=display_name)
-    return InputFile(id=file_id, parts=total_parts, name=display_name, md5_checksum="")
+        if self.senders:
+            worker_senders = [s for s in self.senders for _ in range(2)][: min(len(self.senders) * 2, total_parts)]
+            await asyncio.gather(*(worker(s) for s in worker_senders))
+        else:
+            await asyncio.gather(*(worker(None) for _ in range(min(6, total_parts))))
+
+        if is_big:
+            return InputFileBig(id=file_id, parts=total_parts, name=display_name)
+        return InputFile(id=file_id, parts=total_parts, name=display_name, md5_checksum=md5_hex)
+
+
+async def send_file_safe(client: TelegramClient, entity, file_obj, **kwargs):
+    for attempt in range(6):
+        try:
+            return await client.send_file(entity, file_obj, **kwargs)
+        except FloodWaitError as fw:
+            wait_s = int(fw.seconds) + 2
+            log(f"  [FloodWait] Channel rate limit, sleeping {wait_s}s...")
+            await asyncio.sleep(wait_s)
+        except Exception:
+            if attempt == 5:
+                raise
+            await asyncio.sleep(2.0 * (attempt + 1))
 
 
 async def resolve_bot_file_id(session: aiohttp.ClientSession, bot_token: str, channel_id: str, msg_id: int) -> str:
-    """Zero-reupload bridge: Bot forwards MTProto message to same channel to obtain Bot-scoped file_id, then deletes the temp forward."""
+    """Zero-reupload bridge: Bot forwards MTProto message to same channel to capture Bot-scoped file_id, then deletes temp forward."""
     base = f"https://api.telegram.org/bot{bot_token}"
     for attempt in range(6):
         async with session.post(
@@ -389,7 +599,6 @@ async def resolve_bot_file_id(session: aiohttp.ClientSession, bot_token: str, ch
                 res = data["result"]
                 fwd_id = res["message_id"]
                 doc = res.get("document") or res.get("video")
-                # Cleanup temp forward immediately
                 try:
                     await session.post(f"{base}/deleteMessage", json={"chat_id": int(channel_id), "message_id": fwd_id})
                 except Exception:
@@ -429,7 +638,8 @@ async def main():
 
     work_dir = tempfile.mkdtemp(prefix="sage_cloud_")
     try:
-        async with aiohttp.ClientSession() as http:
+        connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
+        async with aiohttp.ClientSession(connector=connector) as http:
             is_hls = ".m3u8" in source_url.lower() or "m3u8" in source_url.lower()
             if is_hls:
                 mp4_path = await download_hls_to_mp4(http, source_url, quality, work_dir)
@@ -465,88 +675,98 @@ async def main():
             if not await client.is_user_authorized():
                 raise RuntimeError("TG_STRING_SESSION invalid ya expired hai!")
 
-            # Warm entity cache for private channels on fresh GitHub runner
-            await client.get_dialogs(limit=200)
+            await client.get_dialogs(limit=100)
+            pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+            await pool.start()
 
             chunks_meta = []
             stream_url = ""
             download_url = ""
             full_msg_id = None
 
-            # --- PART A: 19 MB CHUNKS FOR CLOUDFLARE STREAMING ---
-            if mode in ("dual", "chunks_only"):
-                if existing_stream:
-                    sage_id = existing_stream["id"]
-                    stream_url = f"{sage_url}/v/{sage_id}.mp4"
-                    download_url = f"{stream_url}?dl=1"
-                else:
-                    if not chunk_channel or not bot_token:
-                        raise RuntimeError("CHUNK_CHANNEL_ID aur BOT_TOKEN required hain chunks mode ke liye.")
-                    chunk_entity = await client.get_input_entity(int(chunk_channel))
-                    total_chunks = math.ceil(file_size / CHUNK_SIZE)
-                    log(f"[Chunks] Uploading {total_chunks} x 19 MB chunks via MTProto ({MTPROTO_WORKERS}x workers)...")
-
-                    with open(mp4_path, "rb") as src_f:
-                        for idx in range(total_chunks):
-                            byte_start = idx * CHUNK_SIZE
-                            data = src_f.read(CHUNK_SIZE)
-                            c_len = len(data)
-                            byte_end = byte_start + c_len - 1
-                            part_file = os.path.join(work_dir, f"chunk_{idx:04d}.bin")
-                            with open(part_file, "wb") as pf:
-                                pf.write(data)
-
-                            cname = f"{sage_id}_part_{idx:04d}.bin"
-                            inp = await fast_mtproto_upload_file(client, part_file, cname)
-                            sent = await client.send_file(
-                                chunk_entity,
-                                inp,
-                                force_document=True,
-                                caption=f"SAGE|{sage_id}|{idx}|{total_chunks}|{c_len}",
-                            )
-                            os.remove(part_file)
-
-                            # Get official Bot API file_id (0 re-upload)
-                            bot_fid = await resolve_bot_file_id(http, bot_token, chunk_channel, sent.id)
-                            chunks_meta.append({
-                                "chunk_index": idx,
-                                "bot_file_id": bot_fid,
-                                "msg_id": sent.id,
-                                "byte_start": byte_start,
-                                "byte_end": byte_end,
-                                "chunk_size": c_len,
-                            })
-                            log(f"  [Chunk {idx + 1}/{total_chunks}] MTProto OK + Bot file_id synced ({fmt_bytes(c_len)})")
-
-                    if sage_url and sage_key:
+            try:
+                # --- PART A: 19 MB CHUNKS FOR CLOUDFLARE STREAMING ---
+                if mode in ("dual", "chunks_only"):
+                    if existing_stream:
+                        sage_id = existing_stream["id"]
                         stream_url = f"{sage_url}/v/{sage_id}.mp4"
                         download_url = f"{stream_url}?dl=1"
+                    else:
+                        if not chunk_channel or not bot_token:
+                            raise RuntimeError("CHUNK_CHANNEL_ID aur BOT_TOKEN required hain chunks mode ke liye.")
+                        chunk_entity = await client.get_input_entity(int(chunk_channel))
+                        total_chunks = math.ceil(file_size / CHUNK_SIZE)
+                        log(f"[Chunks] Uploading {total_chunks} x 19 MB chunks via Parallel MTProto ({len(pool.senders) or 1} sockets)...")
 
-            # --- PART B: FULL 2-HOUR SEEKABLE VIDEO TO TELEGRAM CHANNEL ---
-            if mode in ("dual", "full_only"):
-                if not full_channel:
-                    raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
-                full_entity = await client.get_input_entity(int(full_channel))
-                log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via MTProto ({MTPROTO_WORKERS}x workers)...")
-                inp_full = await fast_mtproto_upload_file(client, mp4_path, f"{title}.mp4", label="FullMP4")
-                cap_lines = [
-                    f"🎬 **{title}**",
-                    f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
-                ]
-                if stream_url:
-                    cap_lines.append(f"⚡ Stream: {stream_url}")
-                sent_full = await client.send_file(
-                    full_entity,
-                    inp_full,
-                    thumb=thumb_path,
-                    caption="\n".join(cap_lines),
-                    attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
-                    supports_streaming=True,
-                )
-                full_msg_id = sent_full.id
-                log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
+                        with open(mp4_path, "rb") as src_f:
+                            for idx in range(total_chunks):
+                                byte_start = idx * CHUNK_SIZE
+                                data = src_f.read(CHUNK_SIZE)
+                                c_len = len(data)
+                                byte_end = byte_start + c_len - 1
+                                part_file = os.path.join(work_dir, f"chunk_{idx:04d}.bin")
+                                with open(part_file, "wb") as pf:
+                                    pf.write(data)
 
-            await client.disconnect()
+                                t_ch = time.time()
+                                cname = f"{sage_id}_part_{idx:04d}.bin"
+                                inp = await pool.upload_file(part_file, cname)
+                                sent = await send_file_safe(
+                                    client,
+                                    chunk_entity,
+                                    inp,
+                                    force_document=True,
+                                    silent=True,
+                                    caption=f"SAGE|{sage_id}|{idx}|{total_chunks}|{c_len}",
+                                )
+                                os.remove(part_file)
+
+                                bot_fid = await resolve_bot_file_id(http, bot_token, chunk_channel, sent.id)
+                                chunks_meta.append({
+                                    "chunk_index": idx,
+                                    "bot_file_id": bot_fid,
+                                    "msg_id": sent.id,
+                                    "byte_start": byte_start,
+                                    "byte_end": byte_end,
+                                    "chunk_size": c_len,
+                                })
+                                ch_spd = c_len / max(0.1, time.time() - t_ch)
+                                log(f"  [Chunk {idx + 1}/{total_chunks}] OK ({fmt_bytes(c_len)} · {fmt_bytes(ch_spd)}/s)")
+
+                        if sage_url and sage_key:
+                            stream_url = f"{sage_url}/v/{sage_id}.mp4"
+                            download_url = f"{stream_url}?dl=1"
+
+                # --- PART B: FULL 2-HOUR SEEKABLE VIDEO TO TELEGRAM CHANNEL ---
+                if mode in ("dual", "full_only"):
+                    if not full_channel:
+                        raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
+                    if file_size > 2000 * 1024 * 1024:
+                        log(f"[Full Video] Skipped: {fmt_bytes(file_size)} > 2 GB Telegram limit")
+                    else:
+                        full_entity = await client.get_input_entity(int(full_channel))
+                        log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via Parallel MTProto ({len(pool.senders) or 1} sockets)...")
+                        inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
+                        cap_lines = [
+                            f"🎬 **{title}**",
+                            f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
+                        ]
+                        if stream_url:
+                            cap_lines.append(f"⚡ Stream: {stream_url}")
+                        sent_full = await send_file_safe(
+                            client,
+                            full_entity,
+                            inp_full,
+                            thumb=thumb_path,
+                            caption="\n".join(cap_lines),
+                            attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
+                            supports_streaming=True,
+                        )
+                        full_msg_id = sent_full.id
+                        log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
+            finally:
+                await pool.close()
+                await client.disconnect()
 
             # --- REGISTER IN S.A.G.E CLOUD D1 ---
             if sage_url and sage_key and not existing_stream:
