@@ -20,13 +20,15 @@ function parseRange(header, totalSize) {
   return { start, end: Math.min(end, totalSize - 1) };
 }
 
-async function getTelegramFilePath(botToken, fileId) {
+async function getTelegramFilePath(botToken, fileId, forceRefresh = false) {
   const cache = caches.default;
-  const cacheKey = new Request(`https://sage-cache.internal/tg-path/${encodeURIComponent(fileId)}`);
-  const cached = await cache.match(cacheKey);
-  if (cached) {
-    const p = await cached.text();
-    if (p) return p;
+  const cacheKey = new Request(`https://sage-cache.internal/tg-path-v2/${encodeURIComponent(fileId)}`);
+  if (!forceRefresh) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      const p = await cached.text();
+      if (p) return p;
+    }
   }
 
   const res = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
@@ -38,8 +40,25 @@ async function getTelegramFilePath(botToken, fileId) {
   await cache.put(
     cacheKey,
     new Response(filePath, { headers: { "Cache-Control": "public, max-age=2400" } })
-  );
+  ).catch(() => {});
   return filePath;
+}
+
+async function fetchTelegramChunkRange(botToken, fileId, localStart, localEnd) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const filePath = await getTelegramFilePath(botToken, fileId, attempt > 0);
+    const tgUrl = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
+    const tgResp = await fetch(tgUrl, {
+      headers: { Range: `bytes=${localStart}-${localEnd}` },
+    });
+    if (tgResp.ok && tgResp.body) return tgResp;
+    if (attempt === 0 && [401, 403, 404].includes(tgResp.status)) {
+      try { await tgResp.body?.cancel?.(); } catch (_) {}
+      continue;
+    }
+    throw new Error(`Telegram chunk fetch failed (${tgResp.status})`);
+  }
+  throw new Error("Telegram chunk fetch failed after refresh");
 }
 
 export async function onRequest(context) {
@@ -111,6 +130,17 @@ export async function onRequest(context) {
 
   const neededChunks = chunks.filter((c) => c.byte_end >= start && c.byte_start <= end);
 
+  // Fast zero-copy path when request fits inside a single 19 MB chunk (95%+ of seeks & Range downloads!)
+  if (neededChunks.length === 1) {
+    const ch = neededChunks[0];
+    const localStart = Math.max(0, start - ch.byte_start);
+    const localEnd = Math.min(ch.chunk_size - 1, end - ch.byte_start);
+    const tgResp = await fetchTelegramChunkRange(botToken, ch.bot_file_id, localStart, localEnd);
+    if (tgResp.status === 206 || (localStart === 0 && localEnd === ch.chunk_size - 1)) {
+      return new Response(tgResp.body, { status: parsed ? 206 : 200, headers: respHeaders });
+    }
+  }
+
   const stream = new ReadableStream({
     async start(controller) {
       try {
@@ -119,16 +149,7 @@ export async function onRequest(context) {
           const localEnd = Math.min(ch.chunk_size - 1, end - ch.byte_start);
           const needLen = localEnd - localStart + 1;
 
-          const filePath = await getTelegramFilePath(botToken, ch.bot_file_id);
-          const tgUrl = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
-          const tgResp = await fetch(tgUrl, {
-            headers: { Range: `bytes=${localStart}-${localEnd}` },
-          });
-
-          if (!tgResp.ok || !tgResp.body) {
-            throw new Error(`Telegram chunk fetch failed (${tgResp.status})`);
-          }
-
+          const tgResp = await fetchTelegramChunkRange(botToken, ch.bot_file_id, localStart, localEnd);
           const reader = tgResp.body.getReader();
           let skip = tgResp.status === 206 ? 0 : localStart;
           let remaining = needLen;
