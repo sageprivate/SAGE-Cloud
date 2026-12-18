@@ -125,15 +125,22 @@ def get_sig_expiry_sec(sig: dict) -> int:
 
 def apply_cf_sig(raw_url: str, sig: dict, start_unix: str = "") -> str:
     p = urlparse(raw_url)
-    qs = parse_qs(p.query, keep_blank_values=True)
+    path_low = p.path.lower()
+    # Never mutate relay/fetch endpoints or URLs that don't need any extra query params!
+    if "/g/relay-fetch" in path_low or "/api/fetch" in path_low:
+        return raw_url
+    existing_keys = set(parse_qs(p.query, keep_blank_values=True).keys())
+    add_parts = []
     if sig and ("cloudfront.net" in p.netloc.lower() or "Signature=" in raw_url or "Policy=" in raw_url):
         for k, v in sig.items():
-            if k not in qs:
-                qs[k] = [v]
-    if start_unix and p.path.lower().endswith(".m3u8") and "start" not in qs:
-        qs["start"] = [start_unix]
-    new_q = urlencode([(k, vals[0]) for k, vals in qs.items()])
-    return urlunparse((p.scheme, p.netloc, p.path, p.params, new_q, p.fragment))
+            if k not in existing_keys and v:
+                add_parts.append(f"{k}={v}")
+    if start_unix and path_low.endswith(".m3u8") and "start" not in existing_keys:
+        add_parts.append(f"start={start_unix}")
+    if not add_parts:
+        return raw_url
+    sep = "&" if p.query else "?"
+    return f"{raw_url}{sep}{'&'.join(add_parts)}"
 
 
 def unwrap_proxy_url(raw_url: str) -> str:
@@ -250,10 +257,22 @@ class AdaptiveFetcher:
                             return await res.text() if as_text else await res.read()
                         if res.status in (403, 429):
                             hit_403 = True
-                        last_err = RuntimeError(f"HTTP {res.status} ({r['name']})")
+                        err_note = ""
+                        if res.status >= 400 and as_text:
+                            try:
+                                raw_e = (await res.text())[:180]
+                                if raw_e.lstrip().startswith("{"):
+                                    je = json.loads(raw_e)
+                                    msg_e = str(je.get("error") or je.get("message") or "").strip()
+                                    if msg_e:
+                                        clean_e = re.sub(r"https?://\S+", "[url]", msg_e)[:100]
+                                        err_note = f" [{clean_e}]"
+                            except Exception:
+                                pass
+                        last_err = RuntimeError(f"HTTP {res.status} ({r['name']}){err_note}")
                         if res.status in (403, 429):
                             continue
-                        if res.status in (404, 410) and (r["proxy"] or not self.proxy_base):
+                        if res.status in (400, 404, 410) and (is_relay_target or r["proxy"] or not self.proxy_base):
                             break
                 except Exception as e:
                     last_err = e
@@ -1089,13 +1108,22 @@ async def run_upload_job(
                 log(f"[Warn] Lock check skipped ({e}); continuing safely...")
 
         # --- DOWNLOAD & BUILD SEEKABLE MP4 ---
-        # Auto-reroute raw upstream /api/fetch URLs through MSM_ORIGIN/g/relay-fetch (guaranteed auth, 0x 403!)
+        # Auto-reroute raw upstream /api/fetch URLs through MSM_ORIGIN/g/relay-fetch & ensure required IDs exist!
         msm_origin_env = (cfg.get("msm_origin") or "").strip().rstrip("/")
-        if "/api/fetch" in source_url.lower() and msm_origin_env and msm_relay_key:
+        if ("/api/fetch" in source_url.lower() or "/g/relay-fetch" in source_url.lower()) and msm_origin_env and msm_relay_key:
             p_raw = urlparse(source_url)
-            if p_raw.query and p_raw.netloc.lower() != urlparse(msm_origin_env).netloc.lower():
-                source_url = f"{msm_origin_env}/g/relay-fetch?{p_raw.query}"
-                log("[Relay Bridge] Routed /api/fetch through MSM Study /g/relay-fetch ✓")
+            rq = parse_qs(p_raw.query, keep_blank_values=True)
+            if ext_batch_id and not rq.get("batchId"):
+                rq["batchId"] = [ext_batch_id]
+            if ext_video_id and not rq.get("videoId"):
+                rq["videoId"] = [ext_video_id]
+            if not rq.get("subjectId"):
+                rq["subjectId"] = ["ABC"]
+            if "topicId" not in rq:
+                rq["topicId"] = [""]
+            clean_qs = urlencode([(k, vals[0]) for k, vals in rq.items()])
+            source_url = f"{msm_origin_env}/g/relay-fetch?{clean_qs}"
+            log("[Relay Bridge] Routed playlist fetch through MSM Study /g/relay-fetch ✓")
 
         src_low = source_url.lower()
         is_hls = (
