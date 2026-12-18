@@ -297,8 +297,14 @@ class AdaptiveFetcher:
                 timeout=aiohttp.ClientTimeout(total=max(timeout_sec, 45)),
             ) as res:
                 status = res.status
-                body = (await res.text()) if (status in (200, 206) and as_text) else (await res.read() if status in (200, 206) else await res.text())
-                return status, body
+                if status in (200, 206):
+                    # ANTI-DECOY GUARD: Genuine /g/dl-proxy ALWAYS sends X-MSM-Chunk-Ok: 1!
+                    # If missing (e.g. old MSM build serving 200 OK decoy MP4), reject immediately!
+                    if res.headers.get("X-MSM-Chunk-Ok") != "1":
+                        return 403, '{"error":"Rejected unverified/decoy response from /g/dl-proxy (deploy MSM Study v48!)"}'
+                    body = (await res.text()) if as_text else (await res.read())
+                    return status, body
+                return status, (await res.text())[:200]
 
         # Route B: Real Chrome/Safari/Edge BoringSSL TLS JA3/JA4 + HTTP/2 Impersonation (curl_cffi)
         if kind == "curl":
@@ -624,7 +630,7 @@ async def download_hls_to_mp4(
     for s in segs:
         queue.put_nowait(s)
 
-    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b""}
+    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b"", "hash_counts": {}}
     max_skips = min(15, max(5, int(total * 0.02)))
 
     async def worker(wid: int):
@@ -649,6 +655,15 @@ async def download_hls_to_mp4(
                 if seg["key"] and seg["key"]["uri"]:
                     kb = await get_aes_key(seg["key"]["uri"])
                     buf = decrypt_aes128(buf, kb, seg["key"]["iv_hex"], seg["seq"])
+                # ANTI-DECOY INTEGRITY GUARD: Real HLS segments NEVER have identical SHA-256 hashes!
+                if len(buf) > 50 * 1024:
+                    seg_h = hashlib.sha256(buf[:65536] + buf[-16384:]).hexdigest()[:16]
+                    cnt_h = state["hash_counts"].get(seg_h, 0) + 1
+                    state["hash_counts"][seg_h] = cnt_h
+                    if cnt_h >= 3:
+                        raise RuntimeError(
+                            f"ANTI-DECOY ABORT: {cnt_h} segments returned identical file ({fmt_bytes(len(buf))}) — decoy/placeholder detected, upload cancelled!"
+                        )
                 state["consec_fail"] = 0
                 state["bytes"] += len(buf)
                 if not state["first_magic"] and len(buf) >= 12:
@@ -659,6 +674,8 @@ async def download_hls_to_mp4(
                 if state["done"] % log_step == 0 or (state["done"] + state["skipped"]) == total:
                     log(f"  [DL] {state['done']}/{total} ({fmt_bytes(state['bytes'])}, route={fetcher.preferred_route})")
             except Exception as err:
+                if "ANTI-DECOY ABORT" in str(err):
+                    raise
                 state["consec_fail"] += 1
                 state["skipped"] += 1
                 log(f"  [Warn] Segment #{seg['idx']} failed: {err}")
