@@ -29,6 +29,13 @@ import time
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
+
+try:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    HAS_CURL_CFFI = True
+except Exception:
+    CurlAsyncSession = None
+    HAS_CURL_CFFI = False
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from telethon import TelegramClient
 from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
@@ -172,8 +179,16 @@ def resolve_rel_url(base_url: str, rel: str) -> str:
     return unwrap_proxy_url(urljoin(base_url.split("?")[0], clean))
 
 
+TLS_PROFILES = ["chrome131", "chrome124", "safari17_0", "edge101"]
+
+
 class AdaptiveFetcher:
-    """Multi-route HLS fetcher with relay-key auth (strictly scoped to relay host), 403/429 WAF shield & adaptive throttling."""
+    """Multi-layer WAF-bypass HLS fetcher:
+    1. Real Browser TLS JA3/JA4 + HTTP/2 Impersonation via curl_cffi (Chrome/Safari/Edge BoringSSL)
+    2. Standard aiohttp fallback (PW Referer + Clean Direct)
+    3. Automatic MSM Study Cloudflare Edge Bridge (POST /g/dl-proxy with X-MSM-Relay-Key — bypasses GitHub Azure IP bans!)
+    4. Optional external proxy_base
+    """
 
     def __init__(
         self,
@@ -183,6 +198,7 @@ class AdaptiveFetcher:
         proxy_base: str = "",
         relay_host: str = "",
         relay_key: str = "",
+        msm_origin: str = "",
     ):
         self.session = session
         self.sig = sig
@@ -190,20 +206,67 @@ class AdaptiveFetcher:
         self.proxy_base = (proxy_base or "").strip().rstrip("/")
         self.relay_host = (relay_host or "").strip().lower()
         self.relay_key = (relay_key or "").strip()
-        self.preferred_route = "direct-pw"
+        self.msm_origin = (msm_origin or "").strip().rstrip("/")
+        self.preferred_route = ""
         self.throttle_level = 0
         self.pause_until = 0.0
+        self._curl_sessions: dict[str, object] = {}
 
-    def _routes(self):
-        all_r = [
-            {"name": "direct-pw", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""},
-            {"name": "direct-clean", "referer": "", "origin": "", "proxy": ""},
-        ]
+    def _get_curl_session(self, profile: str):
+        if not HAS_CURL_CFFI or CurlAsyncSession is None:
+            return None
+        sess = self._curl_sessions.get(profile)
+        if sess is None:
+            try:
+                sess = CurlAsyncSession(impersonate=profile, max_clients=24)
+            except Exception:
+                try:
+                    sess = CurlAsyncSession(impersonate="chrome", max_clients=24)
+                except Exception:
+                    return None
+            self._curl_sessions[profile] = sess
+        return sess
+
+    async def close(self):
+        for sess in list(self._curl_sessions.values()):
+            try:
+                await sess.close()
+            except Exception:
+                pass
+        self._curl_sessions.clear()
+
+    def _routes_for_target(self, target_host: str, is_cf_target: bool) -> list[dict]:
+        all_r = []
+        if HAS_CURL_CFFI:
+            if is_cf_target:
+                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
+                all_r.append({"name": "chrome-tls-clean", "kind": "curl", "referer": "", "origin": "", "proxy": ""})
+            else:
+                all_r.append({"name": "chrome-tls-clean", "kind": "curl", "referer": "", "origin": "", "proxy": ""})
+                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
+        else:
+            if is_cf_target:
+                all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
+                all_r.append({"name": "direct-clean", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
+            else:
+                all_r.append({"name": "direct-clean", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
+                all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
+
+        # Cloudflare Edge Bridge via MSM Study (/g/dl-proxy) — bypasses GitHub Actions Azure IP 403/WAF blocks!
+        if self.msm_origin and self.relay_key:
+            msm_host = urlparse(self.msm_origin).netloc.lower()
+            if msm_host and msm_host != target_host:
+                all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
+
         if self.proxy_base:
-            all_r.append({"name": "proxy", "referer": "", "origin": "", "proxy": self.proxy_base})
-        pref = [r for r in all_r if r["name"] == self.preferred_route]
-        rest = [r for r in all_r if r["name"] != self.preferred_route]
-        return pref + rest
+            all_r.append({"name": "proxy", "kind": "aio", "referer": "", "origin": "", "proxy": self.proxy_base})
+
+        if self.preferred_route:
+            pref = [r for r in all_r if r["name"] == self.preferred_route]
+            rest = [r for r in all_r if r["name"] != self.preferred_route]
+            if pref:
+                return pref + rest
+        return all_r
 
     async def _wait_cooldown(self):
         while time.time() < self.pause_until:
@@ -213,11 +276,92 @@ class AdaptiveFetcher:
         target = time.time() + sec
         if target > self.pause_until:
             self.pause_until = target
-            log(f"  [WAF Shield] {reason} — pausing {sec:.1f}s & rotating route...")
+            log(f"  [WAF Shield] {reason} — pausing {sec:.1f}s & rotating TLS/Edge route...")
 
-    async def fetch(self, raw_url: str, as_text: bool = False, retries: int = 8, timeout_sec: int = 30):
+    async def _exec_one(self, r: dict, signed: str, ua: str, attempt: int, as_text: bool, timeout_sec: int, is_relay_target: bool, is_msm_relay_path: bool):
+        kind = r["kind"]
+
+        # Route A: MSM Study Cloudflare Edge Bridge (POST /g/dl-proxy with X-MSM-Relay-Key)
+        if kind == "msm_dl_proxy":
+            bridge_url = f"{self.msm_origin}/g/dl-proxy"
+            headers = {
+                "User-Agent": ua,
+                "Accept": "*/*",
+                "Content-Type": "application/json",
+                "X-MSM-Relay-Key": self.relay_key,
+            }
+            async with self.session.post(
+                bridge_url,
+                headers=headers,
+                json={"url": signed},
+                timeout=aiohttp.ClientTimeout(total=max(timeout_sec, 45)),
+            ) as res:
+                status = res.status
+                body = (await res.text()) if (status in (200, 206) and as_text) else (await res.read() if status in (200, 206) else await res.text())
+                return status, body
+
+        # Route B: Real Chrome/Safari/Edge BoringSSL TLS JA3/JA4 + HTTP/2 Impersonation (curl_cffi)
+        if kind == "curl":
+            profile = TLS_PROFILES[attempt % len(TLS_PROFILES)]
+            csess = self._get_curl_session(profile)
+            if csess is not None:
+                headers = {
+                    "Accept": "*/*",
+                    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+                    "Sec-Fetch-Dest": "empty",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Site": "cross-site",
+                }
+                if r["referer"]:
+                    headers["Referer"] = r["referer"]
+                    headers["Origin"] = r["origin"]
+                resp = await csess.get(
+                    signed,
+                    headers=headers,
+                    allow_redirects=True,
+                    timeout=timeout_sec,
+                )
+                status = int(resp.status_code)
+                if status in (200, 206):
+                    return status, (resp.text if as_text else bytes(resp.content))
+                return status, (resp.text[:200] if getattr(resp, "text", None) else "")
+
+        # Route C: Standard aiohttp (MSM /g/relay-fetch, proxy_base, or fallback)
+        req_url = (
+            signed
+            if is_relay_target or not r["proxy"]
+            else f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
+        )
+        req_host = urlparse(req_url).netloc.lower()
+        headers = {"User-Agent": ua, "Accept": "*/*"}
+        if self.relay_key and (is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
+            headers["X-MSM-Relay-Key"] = self.relay_key
+        elif r["referer"]:
+            headers["Referer"] = r["referer"]
+            headers["Origin"] = r["origin"]
+
+        async with self.session.get(
+            req_url,
+            headers=headers,
+            allow_redirects=True,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+        ) as res:
+            status = res.status
+            if status in (200, 206):
+                return status, (await res.text() if as_text else await res.read())
+            err_txt = (await res.text())[:200] if as_text else ""
+            return status, err_txt
+
+    async def fetch(self, raw_url: str, as_text: bool = False, retries: int = 6, timeout_sec: int = 30):
         signed = apply_cf_sig(raw_url, self.sig, self.start_unix)
         last_err = None
+        parsed_t = urlparse(signed)
+        target_host = parsed_t.netloc.lower()
+        target_path_low = parsed_t.path.lower()
+        is_msm_relay_path = "/g/relay-fetch" in target_path_low
+        is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host)))
+        is_cf_target = "cloudfront.net" in target_host
+
         for attempt in range(retries):
             await self._wait_cooldown()
             if self.throttle_level >= 2:
@@ -228,68 +372,41 @@ class AdaptiveFetcher:
             ua = UA_POOL[attempt % len(UA_POOL)]
             hit_403 = False
 
-            parsed_t = urlparse(signed)
-            target_host = parsed_t.netloc.lower()
-            target_path_low = parsed_t.path.lower()
-            is_msm_relay_path = "/g/relay-fetch" in target_path_low
-            is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host)))
-            is_cf_target = "cloudfront.net" in target_host
-
             if is_relay_target:
-                route_list = [{"name": "msm-relay", "referer": "", "origin": "", "proxy": ""}]
-            elif not is_cf_target:
-                # Non-CloudFront CDN (/api/fetch chunks): try clean headers FIRST (no fake PW Origin/Referer!)
-                base_r = self._routes()
-                clean_first = [r for r in base_r if r["name"] == "direct-clean"]
-                others = [r for r in base_r if r["name"] != "direct-clean"]
-                route_list = clean_first + others
+                route_list = [{"name": "msm-relay", "kind": "aio", "referer": "", "origin": "", "proxy": ""}]
             else:
-                route_list = self._routes()
+                route_list = self._routes_for_target(target_host, is_cf_target)
 
             for r in route_list:
-                req_url = (
-                    signed
-                    if is_relay_target or not r["proxy"]
-                    else f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
-                )
-                req_host = urlparse(req_url).netloc.lower()
-                headers = {"User-Agent": ua, "Accept": "*/*"}
-                if self.relay_key and (is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
-                    headers["X-MSM-Relay-Key"] = self.relay_key
-                elif r["referer"]:
-                    headers["Referer"] = r["referer"]
-                    headers["Origin"] = r["origin"]
                 try:
-                    async with self.session.get(
-                        req_url,
-                        headers=headers,
-                        allow_redirects=True,
-                        timeout=aiohttp.ClientTimeout(total=timeout_sec),
-                    ) as res:
-                        if res.status in (200, 206):
+                    status, body = await self._exec_one(
+                        r, signed, ua, attempt, as_text, timeout_sec, is_relay_target, is_msm_relay_path
+                    )
+                    if status in (200, 206):
+                        if not is_relay_target and self.preferred_route != r["name"]:
                             self.preferred_route = r["name"]
-                            return await res.text() if as_text else await res.read()
-                        if res.status in (403, 429):
-                            hit_403 = True
-                        err_note = ""
-                        if res.status >= 400 and as_text:
-                            try:
-                                raw_e = (await res.text())[:180]
-                                if raw_e.lstrip().startswith("{"):
-                                    je = json.loads(raw_e)
-                                    msg_e = str(je.get("error") or je.get("message") or "").strip()
-                                    if msg_e:
-                                        clean_e = re.sub(r"https?://\S+", "[url]", msg_e)[:100]
-                                        err_note = f" [{clean_e}]"
-                            except Exception:
-                                pass
-                        last_err = RuntimeError(f"HTTP {res.status} ({r['name']}){err_note}")
-                        if res.status in (403, 429):
-                            continue
-                        if res.status in (400, 404, 410) and (is_relay_target or r["proxy"] or not self.proxy_base):
-                            break
+                            log(f"  [Route Locked ✓] Fast download active via: {r['name']}")
+                        return body
+                    if status in (403, 429):
+                        hit_403 = True
+                    err_note = ""
+                    if status >= 400 and isinstance(body, str) and body.lstrip().startswith("{"):
+                        try:
+                            je = json.loads(body)
+                            msg_e = str(je.get("error") or je.get("message") or "").strip()
+                            if msg_e:
+                                clean_e = re.sub(r"https?://\S+", "[url]", msg_e)[:100]
+                                err_note = f" [{clean_e}]"
+                        except Exception:
+                            pass
+                    last_err = RuntimeError(f"HTTP {status} ({r['name']}){err_note}")
+                    if status in (403, 429, 502, 503, 504):
+                        continue
+                    if status in (400, 404, 410) and is_relay_target:
+                        break
                 except Exception as e:
                     last_err = e
+                    continue
 
             exp_sec = get_sig_expiry_sec(self.sig)
             if hit_403 and exp_sec > 0 and time.time() > exp_sec:
@@ -298,14 +415,13 @@ class AdaptiveFetcher:
             if attempt < retries - 1:
                 if hit_403:
                     self.throttle_level = min(2, self.throttle_level + 1)
-                    wait_s = min(3.5 * (1.6 ** attempt), 24.0)
-                    self._trigger_cooldown(wait_s, f"HTTP 403/429 (try {attempt + 1}/{retries}, lvl={self.throttle_level})")
+                    wait_s = min(3.0 * (1.5 ** attempt), 18.0)
+                    self._trigger_cooldown(wait_s, f"{last_err} (try {attempt + 1}/{retries}, lvl={self.throttle_level})")
                     await asyncio.sleep(wait_s)
                 else:
                     await asyncio.sleep(min(0.8 * (attempt + 1), 4.5))
 
         raise last_err or RuntimeError("Failed HLS segment/playlist fetch after retries")
-
 
 def parse_master_m3u8(text: str, base_url: str, target_quality: str) -> tuple[str, str]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -410,6 +526,7 @@ async def download_hls_to_mp4(
     proxy_base: str = "",
     start_hint: str = "",
     relay_key: str = "",
+    msm_origin: str = "",
 ) -> tuple[str, str]:
     sig = extract_cf_sig(url)
     start_unix = start_hint or extract_start_param(url)
@@ -421,6 +538,10 @@ async def download_hls_to_mp4(
     is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
     relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
     eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
+    eff_msm = (msm_origin or "").strip().rstrip("/")
+    if not eff_msm and "/g/relay-fetch" in parsed_src.path.lower():
+        eff_msm = f"{parsed_src.scheme}://{parsed_src.netloc}"
+    log(f"[TLS Engine] curl_cffi Chrome-Impersonation: {'READY ✓' if HAS_CURL_CFFI else 'fallback'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'}")
     fetcher = AdaptiveFetcher(
         session,
         sig,
@@ -428,6 +549,7 @@ async def download_hls_to_mp4(
         proxy_base=eff_proxy,
         relay_host=relay_host,
         relay_key=relay_key,
+        msm_origin=eff_msm,
     )
     log("[Step 1/4] Fetching HLS playlist...")
     media_url = url
@@ -545,7 +667,10 @@ async def download_hls_to_mp4(
             finally:
                 queue.task_done()
 
-    await asyncio.gather(*(worker(i) for i in range(active_workers)))
+    try:
+        await asyncio.gather(*(worker(i) for i in range(active_workers)))
+    finally:
+        await fetcher.close()
 
     mp4_path = os.path.join(work_dir, "final.mp4")
     is_standalone_mp4_segs = (not init_bytes) and (b"ftyp" in state["first_magic"][4:12])
@@ -1199,6 +1324,7 @@ async def run_upload_job(
                 proxy_base=proxy_base,
                 start_hint=start_hint,
                 relay_key=msm_relay_key,
+                msm_origin=msm_origin_env,
             )
         else:
             mp4_path = await download_direct_to_mp4(http, source_url, work_dir)
