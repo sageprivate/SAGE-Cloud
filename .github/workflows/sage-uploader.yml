@@ -55,6 +55,11 @@ on:
         required: false
         default: ""
         type: string
+      force_reupload:
+        description: "Force Re-Upload / Overwrite existing backup (true/false)"
+        required: false
+        default: "false"
+        type: string
 
 # CRITICAL: Shared global lock with sage-auto-archiver.yml so two GitHub IPs NEVER
 # use TG_STRING_SESSION simultaneously (permanently prevents AuthKeyDuplicatedError!)
@@ -68,7 +73,7 @@ concurrency:
 jobs:
   turbo-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
 
     steps:
       - name: Checkout Uploader Scripts
@@ -124,4 +129,5 @@ jobs:
           PROXY_BASE: ${{ github.event.inputs.proxy_base }}
           CLEAR_KEYS: ${{ github.event.inputs.clear_keys }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
+          FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py
