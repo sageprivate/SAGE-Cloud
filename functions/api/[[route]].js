@@ -199,13 +199,13 @@ export async function onRequest(context) {
 
     if (extKey) {
       row = await env.DB.prepare(
-        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, ext_key
+        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, full_channel_id, ext_key
          FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
       ).bind(extKey).first();
     }
     if (!row && hash) {
       row = await env.DB.prepare(
-        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, ext_key
+        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, full_channel_id, ext_key
          FROM videos WHERE sha256 = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
       ).bind(hash).first();
     }
@@ -226,28 +226,31 @@ export async function onRequest(context) {
     const title = String(body.title || "").trim().slice(0, 140);
     if (!lockKey) return jsonRes({ ok: false, error: "Missing lock_key" }, 400);
 
+    const forceReupload = body.force === true || String(body.force || "").toLowerCase() === "true";
     const now = Date.now();
     await env.DB.prepare(`DELETE FROM upload_locks WHERE expires_at < ?`).bind(now).run().catch(() => {});
 
-    const existing = await env.DB.prepare(
-      `SELECT id, title, file_size, duration, total_chunks, full_msg_id
-       FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
-    ).bind(lockKey).first();
-    if (existing) {
-      return jsonRes({
-        ok: true,
-        acquired: false,
-        alreadyUploaded: true,
-        video: existing,
-        urls: { stream: `${origin}/v/${existing.id}.mp4`, download: `${origin}/v/${existing.id}.mp4?dl=1` },
-      });
+    if (!forceReupload) {
+      const existing = await env.DB.prepare(
+        `SELECT id, title, file_size, duration, total_chunks, full_msg_id, full_channel_id
+         FROM videos WHERE ext_key = ? AND total_chunks > 0 ORDER BY created_at DESC LIMIT 1`
+      ).bind(lockKey).first();
+      if (existing) {
+        return jsonRes({
+          ok: true,
+          acquired: false,
+          alreadyUploaded: true,
+          video: existing,
+          urls: { stream: `${origin}/v/${existing.id}.mp4`, download: `${origin}/v/${existing.id}.mp4?dl=1` },
+        });
+      }
     }
 
     const activeLock = await env.DB.prepare(
       `SELECT lock_key, title, actor, expires_at FROM upload_locks WHERE lock_key = ? AND expires_at > ? LIMIT 1`
     ).bind(lockKey, now).first();
     const canClaimDispatch = Boolean(body.claim_dispatch) && activeLock && activeLock.actor === "dispatched";
-    if (activeLock && !canClaimDispatch) {
+    if (activeLock && !canClaimDispatch && !forceReupload) {
       return jsonRes({
         ok: true,
         acquired: false,
@@ -443,8 +446,15 @@ export async function onRequest(context) {
     const proxyBase = String(body.proxy_base || body.proxyBase || "").trim();
     const clearKeys = String(body.clear_keys || body.clearKeys || "").trim().slice(0, 600);
     const msmCallbackUrl = String(body.msm_callback_url || body.msmCallbackUrl || "").trim();
-    const forceReupload = body.force === true;
+    const forceReupload = body.force === true || String(body.force || "").toLowerCase() === "true";
     const extKey = buildExtKey(batchId, videoId, body.ext_key);
+
+    if (extKey && forceReupload) {
+      const nowF = Date.now();
+      await env.DB.prepare(
+        `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, expires_at, created_at) VALUES (?, ?, ?, ?, ?)`
+      ).bind(extKey, title, "dispatched", nowF + 5 * 60 * 1000, nowF).run().catch(() => {});
+    }
 
     if (extKey && !forceReupload) {
       const now = Date.now();
@@ -504,6 +514,7 @@ export async function onRequest(context) {
           proxy_base: proxyBase,
           clear_keys: clearKeys,
           msm_callback_url: msmCallbackUrl,
+          force_reupload: forceReupload ? "true" : "false",
         },
       }),
     });
