@@ -178,6 +178,7 @@ export function buildExtKey(batchId, videoId, explicitExtKey = "") {
   return "";
 }
 
-export function metaCacheRequest(videoId) {
-  return new Request(`https://sage-cache.internal/video-meta-v4/${encodeURIComponent(String(videoId || ""))}`);
+export function metaCacheRequest(videoId, origin = "https://sage1x.pages.dev") {
+  const base = String(origin || "https://sage1x.pages.dev").replace(/\/+$/, "");
+  return new Request(`${base}/__sage_meta_v5/${encodeURIComponent(String(videoId || ""))}`);
 }
