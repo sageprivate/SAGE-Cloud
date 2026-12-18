@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — Turbo Upload Engine v3.3
+S.A.G.E Cloud — World-Best Turbo Upload Engine v4.0
 - 100% Cloud Execution on GitHub Actions (0 MB mobile data used)
 - PART A (19 MB Cloudflare Stream Chunks): Direct Telegram Bot API HTTPS upload (~15-30 MB/s!)
     * ZERO TG_STRING_SESSION needed for chunks_only mode (immune to AuthKeyDuplicatedError!)
@@ -240,17 +240,19 @@ class AdaptiveFetcher:
         all_r = []
         if HAS_CURL_CFFI:
             if is_cf_target:
-                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
-                all_r.append({"name": "chrome-tls-clean", "kind": "curl", "referer": "", "origin": "", "proxy": ""})
+                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
+                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
             else:
-                all_r.append({"name": "chrome-tls-clean", "kind": "curl", "referer": "", "origin": "", "proxy": ""})
-                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
+                # Non-CF CDNs (e.g. /api/fetch disguised chunks) often reject fake cross-site Sec-Fetch headers -> try bare first!
+                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
+                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
+                all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
         else:
             if is_cf_target:
                 all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
-                all_r.append({"name": "direct-clean", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
+                all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
             else:
-                all_r.append({"name": "direct-clean", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
+                all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
                 all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
 
         # Cloudflare Edge Bridge via MSM Study (/g/dl-proxy) — bypasses GitHub Actions Azure IP 403/WAF blocks!
@@ -315,10 +317,11 @@ class AdaptiveFetcher:
                 headers = {
                     "Accept": "*/*",
                     "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-                    "Sec-Fetch-Dest": "empty",
-                    "Sec-Fetch-Mode": "cors",
-                    "Sec-Fetch-Site": "cross-site",
                 }
+                if r.get("sec_fetch", True):
+                    headers["Sec-Fetch-Dest"] = "empty"
+                    headers["Sec-Fetch-Mode"] = "cors"
+                    headers["Sec-Fetch-Site"] = "cross-site"
                 if r["referer"]:
                     headers["Referer"] = r["referer"]
                     headers["Origin"] = r["origin"]
@@ -384,6 +387,7 @@ class AdaptiveFetcher:
             else:
                 route_list = self._routes_for_target(target_host, is_cf_target)
 
+            route_diag = []
             for r in route_list:
                 try:
                     status, body = await self._exec_one(
@@ -402,17 +406,19 @@ class AdaptiveFetcher:
                             je = json.loads(body)
                             msg_e = str(je.get("error") or je.get("message") or "").strip()
                             if msg_e:
-                                clean_e = re.sub(r"https?://\S+", "[url]", msg_e)[:100]
-                                err_note = f" [{clean_e}]"
+                                clean_e = re.sub(r"https?://\S+", "[url]", msg_e)[:70]
+                                err_note = f"[{clean_e}]"
                         except Exception:
                             pass
-                    last_err = RuntimeError(f"HTTP {status} ({r['name']}){err_note}")
+                    route_diag.append(f"{r['name']}:{status}{err_note}")
+                    last_err = RuntimeError(" | ".join(route_diag))
                     if status in (403, 429, 502, 503, 504):
                         continue
                     if status in (400, 404, 410) and is_relay_target:
                         break
                 except Exception as e:
-                    last_err = e
+                    route_diag.append(f"{r['name']}:{type(e).__name__}")
+                    last_err = RuntimeError(" | ".join(route_diag))
                     continue
 
             exp_sec = get_sig_expiry_sec(self.sig)
@@ -631,17 +637,51 @@ async def download_hls_to_mp4(
     for s in segs:
         queue.put_nowait(s)
 
-    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b"", "hash_counts": {}}
+    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b"", "hash_counts": {}, "refreshed": False}
+    refresh_lock = asyncio.Lock()
+    seg_url_overrides: dict[int, str] = {}
     max_skips = min(15, max(5, int(total * 0.02)))
+
+    async def try_refresh_stale_playlist(reason_err: Exception) -> bool:
+        if state["refreshed"] or not is_dynamic_fetch_url:
+            return False
+        async with refresh_lock:
+            if state["refreshed"]:
+                return bool(seg_url_overrides)
+            state["refreshed"] = True
+            sep = "&" if "?" in media_url else "?"
+            fresh_pl_url = f"{media_url}{sep}nocache=1"
+            log(f"  [Auto-Heal] Segment 403 detected ({str(reason_err)[:110]}) — fetching fresh playlist (?nocache=1)...")
+            try:
+                fresh_txt = await fetcher.fetch(fresh_pl_url, as_text=True, retries=3, timeout_sec=45)
+                if not fresh_txt or not fresh_txt.lstrip().startswith("#EXTM3U"):
+                    return False
+                if "#EXT-X-STREAM-INF:" in fresh_txt:
+                    fresh_child_url, _ = parse_master_m3u8(fresh_txt, fresh_pl_url, target_quality)
+                    fresh_txt = await fetcher.fetch(fresh_child_url, as_text=True, retries=3, timeout_sec=45)
+                    fresh_parsed = parse_media_m3u8(fresh_txt, fresh_child_url)
+                else:
+                    fresh_parsed = parse_media_m3u8(fresh_txt, fresh_pl_url)
+                fresh_segs = fresh_parsed.get("segments") or []
+                if len(fresh_segs) == total:
+                    for fs in fresh_segs:
+                        seg_url_overrides[fs["idx"]] = fs["url"]
+                    fetcher.throttle_level = 0
+                    fetcher.pause_until = 0.0
+                    log(f"  [Auto-Heal ✓] Fresh playlist loaded ({len(fresh_segs)} segments) — retrying with new tokens!")
+                    return True
+            except Exception as re_err:
+                log(f"  [Auto-Heal] Fresh playlist fetch failed: {re_err}")
+            return False
 
     async def worker(wid: int):
         while True:
-            if fetcher.throttle_level >= 2 and wid >= 2:
+            if fetcher.throttle_level >= 2 and wid >= (1 if is_big_chunk_mode else 2):
                 await asyncio.sleep(0.5)
                 if queue.empty():
                     break
                 continue
-            if fetcher.throttle_level == 1 and wid >= (3 if is_big_chunk_mode else 6):
+            if fetcher.throttle_level == 1 and wid >= (2 if is_big_chunk_mode else 6):
                 await asyncio.sleep(0.3)
                 if queue.empty():
                     break
@@ -652,7 +692,15 @@ async def download_hls_to_mp4(
                 break
 
             try:
-                buf = await fetcher.fetch(seg["url"], as_text=False, retries=6, timeout_sec=seg_timeout_sec)
+                seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
+                try:
+                    buf = await fetcher.fetch(seg_u, as_text=False, retries=4 if not state["refreshed"] else 6, timeout_sec=seg_timeout_sec)
+                except Exception as first_seg_err:
+                    if ("403" in str(first_seg_err) or "401" in str(first_seg_err)) and await try_refresh_stale_playlist(first_seg_err):
+                        seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
+                        buf = await fetcher.fetch(seg_u, as_text=False, retries=5, timeout_sec=seg_timeout_sec)
+                    else:
+                        raise
                 if seg["key"] and seg["key"]["uri"]:
                     kb = await get_aes_key(seg["key"]["uri"])
                     buf = decrypt_aes128(buf, kb, seg["key"]["iv_hex"], seg["seq"])
@@ -704,7 +752,7 @@ async def download_hls_to_mp4(
                 if os.path.exists(p):
                     seg_files.append(p)
                     cf.write(f"file '{p}'\n")
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_list, "-c", "copy", "-movflags", "+faststart", mp4_path]
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_list, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
         subprocess.run(cmd, check=True)
         for p in seg_files:
             try:
@@ -723,13 +771,13 @@ async def download_hls_to_mp4(
                         shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
                     os.remove(p)
         cmd = (
-            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
             if init_bytes
-            else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
+            else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
         )
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
             subprocess.run(cmd2, check=True)
         os.remove(merged_path)
     return mp4_path, chosen_label
@@ -1646,6 +1694,8 @@ async def sync_msm_d1(
     download_url: str,
     file_size: int,
     quality: str,
+    full_msg_id: int | None = None,
+    full_channel_id: str = "",
 ) -> bool:
     if not (msm_callback and msm_relay_key and batch_id and video_id and stream_url):
         return False
@@ -1664,6 +1714,8 @@ async def sync_msm_d1(
                     "downloadUrl": download_url,
                     "size": file_size,
                     "quality": quality,
+                    "fullMsgId": full_msg_id,
+                    "fullChannelId": full_channel_id or "",
                 },
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
@@ -1706,7 +1758,10 @@ async def run_upload_job(
     clear_keys_raw = cfg.get("clear_keys") or ""
     start_hint = (cfg.get("start_ts") or "").strip()
     msm_callback = (cfg.get("msm_callback_url") or "").strip()
+    force_reupload = str(cfg.get("force_reupload") or "").strip().lower() in ("1", "true", "yes")
     ext_key = build_ext_key(ext_batch_id, ext_video_id)
+    if force_reupload:
+        log(f"[Force Re-Backup] Overwrite mode active for '{title}' — bypassing duplicate locks ✓")
 
     own_http = http is None
     if own_http:
@@ -1722,7 +1777,7 @@ async def run_upload_job(
                 async with http.post(
                     f"{sage_url}/api/lock/acquire",
                     headers={"X-Sage-Key": sage_key, "Content-Type": "application/json"},
-                    json={"lock_key": ext_key, "title": title, "claim_dispatch": True},
+                    json={"lock_key": ext_key, "title": title, "claim_dispatch": True, "force": force_reupload},
                     timeout=aiohttp.ClientTimeout(total=15),
                 ) as lr:
                     ld = await lr.json(content_type=None)
@@ -1815,9 +1870,9 @@ async def run_upload_job(
         sage_id = f"sg_{secrets.token_hex(6)}"
         log(f"[Info] Ready MP4: {fmt_bytes(file_size)} | {fmt_duration(duration)} | {width}x{height} | SHA256: {sha256[:12]}...")
 
-        # --- LAYER 3 SHA-256 CONTENT DEDUP ---
+        # --- LAYER 3 SHA-256 CONTENT DEDUP (skipped when Admin triggers Force Re-Backup) ---
         existing_stream = None
-        if sage_url and sage_key and mode in ("dual", "chunks_only"):
+        if sage_url and sage_key and mode in ("dual", "chunks_only") and not force_reupload:
             try:
                 async with http.get(
                     f"{sage_url}/api/check-hash?hash={sha256}&ext_key={ext_key}",
@@ -1936,8 +1991,14 @@ async def run_upload_job(
                         if own_client and client is not None:
                             await client.disconnect()
 
-                    # Update D1 row with full_msg_id (or create row if mode == full_only)
+                    # Update D1 row with full_msg_id (or create row if mode == full_only) & update MSM D1 with TG Bot metadata!
                     await _register_sage_d1(full_msg_id)
+                    if stream_url and full_msg_id:
+                        await sync_msm_d1(
+                            http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                            title, stream_url, download_url, file_size, chosen_q,
+                            full_msg_id=full_msg_id, full_channel_id=full_channel
+                        )
             except Exception as part_b_err:
                 if mode == "full_only":
                     raise
@@ -1996,6 +2057,7 @@ async def main():
         "proxy_base": os.environ.get("PROXY_BASE", ""),
         "clear_keys": os.environ.get("CLEAR_KEYS", ""),
         "msm_callback_url": os.environ.get("MSM_CALLBACK_URL", ""),
+        "force_reupload": os.environ.get("FORCE_REUPLOAD", "false"),
     }
     res = await run_upload_job(cfg)
     summary = [
