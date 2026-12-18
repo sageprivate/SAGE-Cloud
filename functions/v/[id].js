@@ -1,7 +1,8 @@
 import { CORS_HEADERS, ensureSchema, metaCacheRequest } from "../_lib/db.js";
 
-const FIRST_WINDOW_BYTES = 1024 * 1024;      // 1 MB instant startup window (moov + first ~12s in ~250ms!)
-const STREAM_WINDOW_BYTES = 3 * 1024 * 1024; // 3 MB smooth playback/seek window
+const MIN_TAIL_BRIDGE_BYTES = 3 * 1024 * 1024;    // If < 3 MB left in current chunk, smoothly bridge into next chunk
+const BRIDGE_WINDOW_BYTES = 10 * 1024 * 1024;     // 10 MB cross-boundary seek/playback window
+const MIN_FIRST_WINDOW_BYTES = 14 * 1024 * 1024;  // Covers large 10-12 MB moov boxes + first frames in ONE single fetch!
 const META_RAM_TTL_MS = 5 * 60 * 1000;
 const PATH_RAM_TTL_MS = 30 * 60 * 1000;
 
@@ -373,6 +374,8 @@ export async function onRequest(context) {
             tgContentLength: sl.respLen,
             tgRangeSupported: sl.status === 206,
             headBoxes: inspectMp4HeadBoxes(merged),
+            window0Bytes: Math.min(totalSize, Math.max(ch0.chunk_size, MIN_FIRST_WINDOW_BYTES)),
+            engineVersion: "sage-v4-chunk-aligned-zerocopy",
             ms: Date.now() - t0,
           },
           null,
@@ -401,13 +404,32 @@ export async function onRequest(context) {
   let start = parsed ? parsed.start : 0;
   let end = parsed ? parsed.end : totalSize - 1;
 
-  // INSTANT-START STREAMING WINDOW:
-  // - Initial bytes=0- -> fast 1 MB response (moov + first ~12s playback immediately!)
-  // - Subsequent open-ended streaming Ranges -> 3 MB slices (fast seeking anywhere in 2h video!)
+  // CHUNK-ALIGNED ZERO-COPY STREAMING WINDOW (v4):
+  // Fixes 10-15s startup spin on 2-hr lectures with large 8-12 MB moov headers!
+  // - Initial bytes=0- -> streams entire Chunk 0 (19 MB) in ONE single ZERO-COPY-206 Telegram fetch (moov + first ~2 min!)
+  // - Mid-file open-ended Ranges -> aligns to current chunk end (100% ZERO-COPY-206, 1 Telegram fetch!), bridging seamlessly if <3 MB left
   // - Full downloads (?dl=1 or no Range) -> uncapped full file streaming
   if (parsed && !forceDownload && parsed.openEnded) {
-    const winBytes = start === 0 ? FIRST_WINDOW_BYTES : STREAM_WINDOW_BYTES;
-    end = Math.min(totalSize - 1, start + winBytes - 1);
+    let curCh = null;
+    for (let i = 0; i < chunks.length; i++) {
+      if (start >= chunks[i].byte_start && start <= chunks[i].byte_end) {
+        curCh = chunks[i];
+        break;
+      }
+    }
+    if (start === 0) {
+      const ch0End = curCh ? curCh.byte_end : (MIN_FIRST_WINDOW_BYTES - 1);
+      end = Math.min(totalSize - 1, Math.max(ch0End, MIN_FIRST_WINDOW_BYTES - 1));
+    } else if (curCh) {
+      const remInChunk = curCh.byte_end - start + 1;
+      if (remInChunk >= MIN_TAIL_BRIDGE_BYTES || curCh.byte_end >= totalSize - 1) {
+        end = Math.min(totalSize - 1, curCh.byte_end);
+      } else {
+        end = Math.min(totalSize - 1, start + BRIDGE_WINDOW_BYTES - 1);
+      }
+    } else {
+      end = Math.min(totalSize - 1, start + BRIDGE_WINDOW_BYTES - 1);
+    }
   }
 
   const contentLength = end - start + 1;
@@ -418,7 +440,7 @@ export async function onRequest(context) {
     "Content-Type": "video/mp4",
     "Accept-Ranges": "bytes",
     "Content-Length": String(contentLength),
-    "Cache-Control": "public, max-age=3600",
+    "Cache-Control": "public, max-age=86400, immutable",
     "Cross-Origin-Resource-Policy": "cross-origin",
     "X-Content-Type-Options": "nosniff",
     "Content-Disposition": `${forceDownload ? "attachment" : "inline"}; filename="${safeName}"`,
@@ -447,10 +469,10 @@ export async function onRequest(context) {
     return new Response("Chunk range missing", { status: 404, headers: CORS_HEADERS });
   }
 
-  // Silently pre-warm next chunk's Telegram file_path near chunk boundary for seamless playback!
+  // Silently pre-warm next chunk's Telegram file_path (always warm Chunk 1 on startup + near chunk boundaries!)
   if (typeof waitUntil === "function" && lastChunkArrayIdx >= 0 && lastChunkArrayIdx + 1 < chunks.length) {
     const lastJob = jobs[jobs.length - 1];
-    if (lastJob.localEnd >= lastJob.ch.chunk_size - 4 * 1024 * 1024) {
+    if (start === 0 || lastJob.localEnd >= lastJob.ch.chunk_size - 6 * 1024 * 1024) {
       const nextCh = chunks[lastChunkArrayIdx + 1];
       waitUntil(getTelegramFilePath(url, botToken, nextCh.bot_file_id, false, waitUntil).catch(() => {}));
     }
