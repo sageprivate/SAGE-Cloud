@@ -333,7 +333,7 @@ export async function onRequest(context) {
       await env.DB.batch(stmts.slice(i, i + 40));
     }
 
-    const purgeJob = caches.default.delete(metaCacheRequest(vidId)).catch(() => {});
+    const purgeJob = caches.default.delete(metaCacheRequest(vidId, origin)).catch(() => {});
     if (typeof waitUntil === "function") waitUntil(purgeJob);
 
     return jsonRes({
@@ -403,7 +403,7 @@ export async function onRequest(context) {
     const newTitle = String(body.title || "").trim().slice(0, 140);
     if (!newTitle) return jsonRes({ ok: false, error: "Title cannot be empty." }, 400);
     await env.DB.prepare(`UPDATE videos SET title = ? WHERE id = ?`).bind(newTitle, id).run();
-    const purgeJob = caches.default.delete(metaCacheRequest(id)).catch(() => {});
+    const purgeJob = caches.default.delete(metaCacheRequest(id, origin)).catch(() => {});
     if (typeof waitUntil === "function") waitUntil(purgeJob);
     return jsonRes({ ok: true, id, title: newTitle });
   }
@@ -416,7 +416,7 @@ export async function onRequest(context) {
       env.DB.prepare(`DELETE FROM chunks WHERE video_id = ?`).bind(id),
       env.DB.prepare(`DELETE FROM videos WHERE id = ?`).bind(id),
     ]);
-    const purgeJob = caches.default.delete(metaCacheRequest(id)).catch(() => {});
+    const purgeJob = caches.default.delete(metaCacheRequest(id, origin)).catch(() => {});
     if (typeof waitUntil === "function") waitUntil(purgeJob);
     return jsonRes({ ok: true, deleted: id });
   }
