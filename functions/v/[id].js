@@ -1,7 +1,7 @@
 import { CORS_HEADERS, ensureSchema, metaCacheRequest } from "../_lib/db.js";
 
-const FIRST_WINDOW_BYTES = 2 * 1024 * 1024;  // 2 MB instant startup window for bytes=0- (~25s of 480p video!)
-const STREAM_WINDOW_BYTES = 4 * 1024 * 1024; // 4 MB smooth streaming window for subsequent seeks/playback
+const FIRST_WINDOW_BYTES = 1024 * 1024;      // 1 MB instant startup window (moov + first ~12s in ~250ms!)
+const STREAM_WINDOW_BYTES = 3 * 1024 * 1024; // 3 MB smooth playback/seek window
 const META_RAM_TTL_MS = 5 * 60 * 1000;
 const PATH_RAM_TTL_MS = 30 * 60 * 1000;
 
@@ -9,6 +9,12 @@ const videoMetaRam = new Map();     // videoId -> { data, exp }
 const tgPathRam = new Map();        // fileId -> { path, exp }
 const inFlightMeta = new Map();     // videoId -> Promise
 const inFlightPaths = new Map();    // fileId -> Promise
+
+function canUseEdgeCache(hostname) {
+  const h = String(hostname || "").toLowerCase();
+  // Cloudflare Cache API (caches.default) is a NO-OP on *.pages.dev / *.workers.dev — only active on custom zones!
+  return Boolean(h && !h.endsWith(".pages.dev") && !h.endsWith(".workers.dev") && h !== "localhost");
+}
 
 function pruneMap(map, maxSize, isExpired) {
   if (map.size <= maxSize) return;
@@ -44,27 +50,29 @@ function parseRange(header, totalSize) {
   return { start, end: Math.min(end, totalSize - 1), openEnded };
 }
 
-async function getVideoMetaCached(env, origin, videoId, waitUntil) {
+async function getVideoMetaCached(env, urlObj, videoId, waitUntil) {
   const now = Date.now();
   const ramHit = videoMetaRam.get(videoId);
   if (ramHit && now < ramHit.exp) return ramHit.data;
 
   if (inFlightMeta.has(videoId)) return await inFlightMeta.get(videoId);
 
+  const useCache = canUseEdgeCache(urlObj.hostname);
   const job = (async () => {
-    const cache = caches.default;
-    const cReq = metaCacheRequest(videoId, origin);
-    try {
-      const edgeHit = await cache.match(cReq);
-      if (edgeHit) {
-        const parsed = await edgeHit.json();
-        if (parsed && parsed.video && Array.isArray(parsed.chunks) && parsed.chunks.length) {
-          videoMetaRam.set(videoId, { data: parsed, exp: now + META_RAM_TTL_MS });
-          pruneMap(videoMetaRam, 240, (v) => now >= v.exp);
-          return parsed;
+    const cReq = useCache ? metaCacheRequest(videoId, urlObj.origin) : null;
+    if (cReq) {
+      try {
+        const edgeHit = await caches.default.match(cReq);
+        if (edgeHit) {
+          const parsed = await edgeHit.json();
+          if (parsed && parsed.video && Array.isArray(parsed.chunks) && parsed.chunks.length) {
+            videoMetaRam.set(videoId, { data: parsed, exp: now + META_RAM_TTL_MS });
+            pruneMap(videoMetaRam, 240, (v) => now >= v.exp);
+            return parsed;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     await ensureSchema(env.DB);
     const [video, chunksRes] = await Promise.all([
@@ -81,14 +89,16 @@ async function getVideoMetaCached(env, origin, videoId, waitUntil) {
     videoMetaRam.set(videoId, { data, exp: now + META_RAM_TTL_MS });
     pruneMap(videoMetaRam, 240, (v) => now >= v.exp);
 
-    const putJob = cache.put(
-      cReq,
-      new Response(JSON.stringify(data), {
-        headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" },
-      })
-    ).catch(() => {});
-    if (typeof waitUntil === "function") waitUntil(putJob);
-
+    if (cReq && typeof waitUntil === "function") {
+      waitUntil(
+        caches.default.put(
+          cReq,
+          new Response(JSON.stringify(data), {
+            headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" },
+          })
+        ).catch(() => {})
+      );
+    }
     return data;
   })();
 
@@ -100,7 +110,7 @@ async function getVideoMetaCached(env, origin, videoId, waitUntil) {
   }
 }
 
-async function getTelegramFilePath(origin, botToken, fileId, forceRefresh = false, waitUntil = null) {
+async function getTelegramFilePath(urlObj, botToken, fileId, forceRefresh = false, waitUntil = null) {
   const now = Date.now();
   if (!forceRefresh) {
     const ramHit = tgPathRam.get(fileId);
@@ -112,12 +122,12 @@ async function getTelegramFilePath(origin, botToken, fileId, forceRefresh = fals
   const inflightKey = `${fileId}:${forceRefresh ? 1 : 0}`;
   if (inFlightPaths.has(inflightKey)) return await inFlightPaths.get(inflightKey);
 
+  const useCache = canUseEdgeCache(urlObj.hostname);
   const job = (async () => {
-    const cache = caches.default;
-    const cacheKey = new Request(`${origin}/__sage_tgpath_v5/${encodeURIComponent(fileId)}`);
-    if (!forceRefresh) {
+    const cacheKey = useCache ? new Request(`${urlObj.origin}/__sage_tgpath_v5/${encodeURIComponent(fileId)}`) : null;
+    if (cacheKey && !forceRefresh) {
       try {
-        const cached = await cache.match(cacheKey);
+        const cached = await caches.default.match(cacheKey);
         if (cached) {
           const p = await cached.text();
           if (p) {
@@ -132,18 +142,20 @@ async function getTelegramFilePath(origin, botToken, fileId, forceRefresh = fals
     const res = await fetch(`https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`);
     const data = await res.json();
     if (!data.ok || !data.result?.file_path) {
-      throw new Error(`Telegram getFile failed: ${JSON.stringify(data)}`);
+      throw new Error(`Telegram getFile failed: ${data.description || res.status}`);
     }
     const filePath = data.result.file_path;
     tgPathRam.set(fileId, { path: filePath, exp: now + PATH_RAM_TTL_MS });
     pruneMap(tgPathRam, 600, (v) => now >= v.exp);
 
-    const putJob = cache.put(
-      cacheKey,
-      new Response(filePath, { headers: { "Cache-Control": "public, max-age=2400" } })
-    ).catch(() => {});
-    if (typeof waitUntil === "function") waitUntil(putJob);
-
+    if (cacheKey && typeof waitUntil === "function") {
+      waitUntil(
+        caches.default.put(
+          cacheKey,
+          new Response(filePath, { headers: { "Cache-Control": "public, max-age=2400" } })
+        ).catch(() => {})
+      );
+    }
     return filePath;
   })();
 
@@ -155,95 +167,49 @@ async function getTelegramFilePath(origin, botToken, fileId, forceRefresh = fals
   }
 }
 
-async function fetchTelegramFullChunk(origin, botToken, fileId, waitUntil = null) {
+// Fetches exact byte range [localStart..localEnd] from Telegram Bot API file server!
+// - Zero tee() on *.pages.dev (prevents workerd tee deadlock / memory bloat!)
+// - Sends Range: bytes=localStart-localEnd so Telegram serves ONLY the requested 1-3 MB slice when supported!
+// - Handles both 206 Partial Content (zero-copy!) and 200 OK (clean low-RAM slice!) seamlessly!
+async function fetchTelegramSlice(urlObj, botToken, ch, localStart, localEnd, waitUntil = null) {
+  const needLen = localEnd - localStart + 1;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const filePath = await getTelegramFilePath(origin, botToken, fileId, attempt > 0, waitUntil);
+    const filePath = await getTelegramFilePath(urlObj, botToken, ch.bot_file_id, attempt > 0, waitUntil);
     const tgUrl = `https://api.telegram.org/file/bot${botToken}/${filePath}`;
-    // Telegram Bot API ignores Range headers and always returns 200 OK (full <=19 MB chunk)
-    const tgResp = await fetch(tgUrl);
-    if (tgResp.ok && tgResp.body) return tgResp;
+    const tgResp = await fetch(tgUrl, {
+      headers: { Range: `bytes=${localStart}-${localEnd}` },
+    });
+    if ((tgResp.ok || tgResp.status === 206) && tgResp.body) {
+      const respLen = Number(tgResp.headers.get("Content-Length") || 0);
+      const isExact206 = tgResp.status === 206 && (!respLen || respLen === needLen);
+      const isExactWhole = tgResp.status === 200 && localStart === 0 && (!respLen || respLen === needLen);
+      return {
+        body: tgResp.body,
+        status: tgResp.status,
+        respLen,
+        skip: isExact206 ? 0 : localStart,
+        take: needLen,
+        exactZeroCopy: isExact206 || isExactWhole,
+      };
+    }
     if (attempt === 0 && [401, 403, 404].includes(tgResp.status)) {
       try { await tgResp.body?.cancel?.(); } catch (_) {}
       continue;
     }
-    throw new Error(`Telegram chunk fetch failed (${tgResp.status})`);
+    throw new Error(`Telegram chunk fetch failed (HTTP ${tgResp.status})`);
   }
   throw new Error("Telegram chunk fetch failed after path refresh");
 }
 
-// Opens a slice [localStart..localEnd] of a 19 MB Telegram chunk using Cloudflare PoP Edge Cache!
-// - Cache HIT: Cloudflare natively serves exact Range (206) or fast edge body (~5ms, 0 Telegram load!)
-// - Cache MISS: Fetches full 19 MB chunk ONCE from Telegram, tees it so client streams immediately
-//   while background waitUntil() caches the entire 19 MB chunk for 24h!
-async function openChunkSlice(origin, botToken, ch, localStart, localEnd, waitUntil) {
-  const cache = caches.default;
-  const chunkUrl = `${origin}/__sage_chunk_v5/${encodeURIComponent(ch.bot_file_id)}`;
-  const needLen = localEnd - localStart + 1;
-
-  // 1. Try Cloudflare PoP Edge Cache with native Range support (~5ms HIT!)
-  try {
-    const rangeReq = new Request(chunkUrl, {
-      headers: { Range: `bytes=${localStart}-${localEnd}` },
-    });
-    const hit = await cache.match(rangeReq);
-    if (hit && hit.body) {
-      const hitLen = Number(hit.headers.get("Content-Length") || 0);
-      const isExact206 = hit.status === 206 && (!hitLen || hitLen === needLen);
-      const isFullWhole = hit.status === 200 && localStart === 0 && needLen === ch.chunk_size;
-      return {
-        body: hit.body,
-        skip: isExact206 ? 0 : localStart,
-        take: needLen,
-        exactZeroCopy: isExact206 || isFullWhole,
-        hit: true,
-      };
-    }
-  } catch (_) {}
-
-  // 2. Cold MISS: fetch full 19 MB chunk ONCE from Telegram & cache in background via tee()!
-  const tgResp = await fetchTelegramFullChunk(origin, botToken, ch.bot_file_id, waitUntil);
-  const respLen = Number(tgResp.headers.get("Content-Length") || 0);
-  const canCacheFull =
-    tgResp.status === 200 &&
-    typeof waitUntil === "function" &&
-    typeof tgResp.body.tee === "function" &&
-    (!respLen || respLen === ch.chunk_size);
-
-  if (canCacheFull) {
-    const [clientBranch, cacheBranch] = tgResp.body.tee();
-    const cacheResp = new Response(cacheBranch, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(ch.chunk_size),
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=86400, immutable",
-      },
-    });
-    waitUntil(cache.put(new Request(chunkUrl), cacheResp).catch(() => {}));
-    return {
-      body: clientBranch,
-      skip: localStart,
-      take: needLen,
-      exactZeroCopy: localStart === 0 && needLen === ch.chunk_size,
-      hit: false,
-    };
-  }
-
-  return {
-    body: tgResp.body,
-    skip: localStart,
-    take: needLen,
-    exactZeroCopy: localStart === 0 && needLen === ch.chunk_size,
-    hit: false,
-  };
-}
-
-function createSliceStream(firstOpened, remainingJobs, origin, botToken, waitUntil) {
-  let activeReader = firstOpened.body.getReader();
-  let skip = firstOpened.skip;
-  let remaining = firstOpened.take;
-  let jobIdx = 0;
+// Backpressure-safe lazy pull() stream:
+// - NEVER uses tee() or buffers whole 19 MB chunks in RAM
+// - Closes immediately the exact byte `remaining === 0` (fixes Chrome waiting-for-EOF hang!)
+// - Lazy mode (firstOpened === null) lets Chrome's initial document GET get 200 headers in ~15ms with 0 wasted Telegram fetches!
+function createLazySliceStream(firstOpened, jobs, urlObj, botToken, waitUntil) {
+  let activeReader = firstOpened ? firstOpened.body.getReader() : null;
+  let skip = firstOpened ? firstOpened.skip : 0;
+  let remaining = firstOpened ? firstOpened.take : 0;
+  let jobIdx = firstOpened ? 1 : 0;
 
   return new ReadableStream({
     async pull(controller) {
@@ -254,13 +220,13 @@ function createSliceStream(firstOpened, remainingJobs, origin, botToken, waitUnt
               await activeReader.cancel().catch(() => {});
               activeReader = null;
             }
-            if (jobIdx >= remainingJobs.length) {
+            if (jobIdx >= jobs.length) {
               controller.close();
               return;
             }
-            const nextJob = remainingJobs[jobIdx++];
-            const opened = await openChunkSlice(
-              origin,
+            const nextJob = jobs[jobIdx++];
+            const opened = await fetchTelegramSlice(
+              urlObj,
               botToken,
               nextJob.ch,
               nextJob.localStart,
@@ -292,9 +258,14 @@ function createSliceStream(firstOpened, remainingJobs, origin, botToken, waitUnt
           if (buf.byteLength > 0) {
             remaining -= buf.byteLength;
             controller.enqueue(buf);
-            if (remaining <= 0 && activeReader) {
-              await activeReader.cancel().catch(() => {});
-              activeReader = null;
+            if (remaining <= 0) {
+              if (activeReader) {
+                await activeReader.cancel().catch(() => {});
+                activeReader = null;
+              }
+              if (jobIdx >= jobs.length) {
+                controller.close();
+              }
             }
             return;
           }
@@ -316,6 +287,23 @@ function createSliceStream(firstOpened, remainingJobs, origin, botToken, waitUnt
   });
 }
 
+function inspectMp4HeadBoxes(bytes) {
+  const boxes = [];
+  let off = 0;
+  while (off + 8 <= bytes.length && boxes.length < 8) {
+    const size =
+      ((bytes[off] << 24) >>> 0) +
+      (bytes[off + 1] << 16) +
+      (bytes[off + 2] << 8) +
+      bytes[off + 3];
+    const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+    boxes.push(`${type}:${size}`);
+    if (size < 8) break;
+    off += size;
+  }
+  return boxes;
+}
+
 export async function onRequest(context) {
   const { request, env, params } = context;
   const waitUntil = typeof context.waitUntil === "function" ? context.waitUntil.bind(context) : null;
@@ -335,16 +323,71 @@ export async function onRequest(context) {
   const rawId = String(params.id || "");
   const videoId = rawId.replace(/\.mp4$/i, "");
   const url = new URL(request.url);
-  const origin = url.origin;
   const forceDownload = url.searchParams.get("dl") === "1";
 
-  const meta = await getVideoMetaCached(env, origin, videoId, waitUntil);
+  const meta = await getVideoMetaCached(env, url, videoId, waitUntil);
   if (!meta) {
     return new Response("Video not found", { status: 404, headers: CORS_HEADERS });
   }
 
   const { video, chunks } = meta;
   const totalSize = Number(video.file_size);
+
+  // 1-Second Safe Stream Diagnostic (?probe=1) — zero secrets/tokens exposed!
+  if (url.searchParams.get("probe") === "1") {
+    const t0 = Date.now();
+    try {
+      const ch0 = chunks[0];
+      const probeEnd = Math.min(ch0.chunk_size - 1, 65535);
+      const sl = await fetchTelegramSlice(url, botToken, ch0, 0, probeEnd, waitUntil);
+      const reader = sl.body.getReader();
+      const got = [];
+      let gotLen = 0;
+      while (gotLen < 4096) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        got.push(value);
+        gotLen += value.byteLength;
+      }
+      await reader.cancel().catch(() => {});
+      const merged = new Uint8Array(Math.min(gotLen, 4096));
+      let pos = 0;
+      for (const part of got) {
+        const slice = part.subarray(0, merged.length - pos);
+        merged.set(slice, pos);
+        pos += slice.length;
+        if (pos >= merged.length) break;
+      }
+      const sumChunks = chunks.reduce((a, c) => a + Number(c.chunk_size || 0), 0);
+      return new Response(
+        JSON.stringify(
+          {
+            ok: true,
+            videoId,
+            fileSize: totalSize,
+            sumChunkSizes: sumChunks,
+            sizeMatchesChunks: totalSize === sumChunks,
+            totalChunks: chunks.length,
+            chunk0Size: ch0.chunk_size,
+            tgStatus: sl.status,
+            tgContentLength: sl.respLen,
+            tgRangeSupported: sl.status === 206,
+            headBoxes: inspectMp4HeadBoxes(merged),
+            ms: Date.now() - t0,
+          },
+          null,
+          2
+        ),
+        { headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } }
+      );
+    } catch (err) {
+      return new Response(
+        JSON.stringify({ ok: false, videoId, error: String(err?.message || err), ms: Date.now() - t0 }),
+        { status: 502, headers: { ...CORS_HEADERS, "Content-Type": "application/json; charset=utf-8" } }
+      );
+    }
+  }
+
   const rangeHeader = request.headers.get("Range");
   const parsed = rangeHeader ? parseRange(rangeHeader, totalSize) : null;
 
@@ -359,8 +402,8 @@ export async function onRequest(context) {
   let end = parsed ? parsed.end : totalSize - 1;
 
   // INSTANT-START STREAMING WINDOW:
-  // - Initial bytes=0- -> fast 2 MB response (moov + ~25s playback in ~250ms while full 19 MB chunk caches!)
-  // - Subsequent open-ended streaming Ranges -> 4 MB slices (served at ~5ms from cached 19 MB chunk!)
+  // - Initial bytes=0- -> fast 1 MB response (moov + first ~12s playback immediately!)
+  // - Subsequent open-ended streaming Ranges -> 3 MB slices (fast seeking anywhere in 2h video!)
   // - Full downloads (?dl=1 or no Range) -> uncapped full file streaming
   if (parsed && !forceDownload && parsed.openEnded) {
     const winBytes = start === 0 ? FIRST_WINDOW_BYTES : STREAM_WINDOW_BYTES;
@@ -385,7 +428,7 @@ export async function onRequest(context) {
   }
 
   if (request.method === "HEAD") {
-    return new Response(null, { status: parsed ? 206 : 200, headers: { ...baseHeaders, "X-Sage-Cache": "HEAD" } });
+    return new Response(null, { status: parsed ? 206 : 200, headers: { ...baseHeaders, "X-Sage-Mode": "HEAD" } });
   }
 
   const jobs = [];
@@ -404,29 +447,41 @@ export async function onRequest(context) {
     return new Response("Chunk range missing", { status: 404, headers: CORS_HEADERS });
   }
 
-  // Silently pre-warm next chunk's Telegram file_path when approaching the end of current 19 MB chunk!
+  // Silently pre-warm next chunk's Telegram file_path near chunk boundary for seamless playback!
   if (typeof waitUntil === "function" && lastChunkArrayIdx >= 0 && lastChunkArrayIdx + 1 < chunks.length) {
     const lastJob = jobs[jobs.length - 1];
-    if (lastJob.localEnd >= lastJob.ch.chunk_size - 5 * 1024 * 1024) {
+    if (lastJob.localEnd >= lastJob.ch.chunk_size - 4 * 1024 * 1024) {
       const nextCh = chunks[lastChunkArrayIdx + 1];
-      waitUntil(getTelegramFilePath(origin, botToken, nextCh.bot_file_id, false, waitUntil).catch(() => {}));
+      waitUntil(getTelegramFilePath(url, botToken, nextCh.bot_file_id, false, waitUntil).catch(() => {}));
     }
   }
 
-  const first = jobs[0];
-  const firstOpened = await openChunkSlice(origin, botToken, first.ch, first.localStart, first.localEnd, waitUntil);
-
-  // Zero-copy fast path when single chunk returned exact byte range from Edge Cache or Telegram!
-  if (jobs.length === 1 && firstOpened.exactZeroCopy) {
-    return new Response(firstOpened.body, {
-      status: parsed ? 206 : 200,
-      headers: { ...baseHeaders, "X-Sage-Cache": firstOpened.hit ? "HIT" : "MISS" },
+  // FAST DOCUMENT-OPEN PATH:
+  // When user opens /v/id.mp4 directly in browser address bar (no Range, not ?dl=1),
+  // return 200 headers in ~15ms with a LAZY stream so Chrome immediately switches to <video> Range: bytes=0-
+  // without wasting a 19 MB Telegram fetch!
+  if (!parsed && !forceDownload) {
+    const lazyStream = createLazySliceStream(null, jobs, url, botToken, waitUntil);
+    return new Response(lazyStream, {
+      status: 200,
+      headers: { ...baseHeaders, "X-Sage-Mode": "LAZY-DOC" },
     });
   }
 
-  const stream = createSliceStream(firstOpened, jobs.slice(1), origin, botToken, waitUntil);
+  const first = jobs[0];
+  const firstOpened = await fetchTelegramSlice(url, botToken, first.ch, first.localStart, first.localEnd, waitUntil);
+
+  // ZERO-COPY FAST PATH: Telegram returned exact requested byte slice (206 or full chunk 200)!
+  if (jobs.length === 1 && firstOpened.exactZeroCopy) {
+    return new Response(firstOpened.body, {
+      status: parsed ? 206 : 200,
+      headers: { ...baseHeaders, "X-Sage-Mode": firstOpened.status === 206 ? "ZERO-COPY-206" : "ZERO-COPY-200" },
+    });
+  }
+
+  const stream = createLazySliceStream(firstOpened, jobs, url, botToken, waitUntil);
   return new Response(stream, {
     status: parsed ? 206 : 200,
-    headers: { ...baseHeaders, "X-Sage-Cache": firstOpened.hit ? "HIT" : "MISS" },
+    headers: { ...baseHeaders, "X-Sage-Mode": firstOpened.status === 206 ? "MULTI-206" : "SLICE-200" },
   });
 }
