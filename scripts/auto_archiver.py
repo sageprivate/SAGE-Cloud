@@ -118,7 +118,7 @@ async def main():
         already_backed = 0
         pending = []
         seen_pending_keys = set()
-        proxy_base = ""
+        proxy_base = os.environ.get("PROXY_BASE", "").strip().rstrip("/")
         scanned_ok = 0
 
         for b_idx, b_id in enumerate(batch_ids, 1):

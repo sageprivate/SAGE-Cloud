@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — World-Best Turbo Upload Engine v4.0
+S.A.G.E Cloud — World-Best Turbo Upload Engine v4.1 (Mumbai Relay Ready)
 - 100% Cloud Execution on GitHub Actions (0 MB mobile data used)
 - PART A (19 MB Cloudflare Stream Chunks): Direct Telegram Bot API HTTPS upload (~15-30 MB/s!)
     * ZERO TG_STRING_SESSION needed for chunks_only mode (immune to AuthKeyDuplicatedError!)
@@ -262,7 +262,13 @@ class AdaptiveFetcher:
                 all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
 
         if self.proxy_base:
-            all_r.append({"name": "proxy", "kind": "aio", "referer": "", "origin": "", "proxy": self.proxy_base})
+            proxy_entry = {"name": "mumbai-relay", "kind": "aio", "referer": "", "origin": "", "proxy": self.proxy_base}
+            # For non-CloudFront India geo-locked chunks (/api/fetch), hit Mumbai relay FIRST (0ms wasted on USA 403s!)
+            # For CloudFront, keep direct Chrome-TLS first so Vercel quota is NEVER spent on open CloudFront lectures!
+            if not is_cf_target:
+                all_r.insert(0, proxy_entry)
+            else:
+                all_r.append(proxy_entry)
 
         if self.preferred_route:
             pref = [r for r in all_r if r["name"] == self.preferred_route]
@@ -336,15 +342,16 @@ class AdaptiveFetcher:
                     return status, (resp.text if as_text else bytes(resp.content))
                 return status, (resp.text[:200] if getattr(resp, "text", None) else "")
 
-        # Route C: Standard aiohttp (MSM /g/relay-fetch, proxy_base, or fallback)
+        # Route C: Standard aiohttp (MSM /g/relay-fetch, Mumbai Vercel PROXY_BASE, or direct fallback)
+        use_proxy = bool(r["proxy"]) and not is_relay_target
         req_url = (
-            signed
-            if is_relay_target or not r["proxy"]
-            else f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
+            f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
+            if use_proxy
+            else signed
         )
         req_host = urlparse(req_url).netloc.lower()
         headers = {"User-Agent": ua, "Accept": "*/*"}
-        if self.relay_key and (is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
+        if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
         elif r["referer"]:
             headers["Referer"] = r["referer"]
@@ -354,12 +361,15 @@ class AdaptiveFetcher:
             req_url,
             headers=headers,
             allow_redirects=True,
-            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+            timeout=aiohttp.ClientTimeout(total=max(timeout_sec, 45) if use_proxy else timeout_sec),
         ) as res:
             status = res.status
             if status in (200, 206):
                 return status, (await res.text() if as_text else await res.read())
-            err_txt = (await res.text())[:200] if as_text else ""
+            try:
+                err_txt = (await res.text())[:220]
+            except Exception:
+                err_txt = ""
             return status, err_txt
 
     async def fetch(self, raw_url: str, as_text: bool = False, retries: int = 6, timeout_sec: int = 30):
@@ -554,7 +564,7 @@ async def download_hls_to_mp4(
     eff_msm = (msm_origin or "").strip().rstrip("/")
     if not eff_msm and "/g/relay-fetch" in parsed_src.path.lower():
         eff_msm = f"{parsed_src.scheme}://{parsed_src.netloc}"
-    log(f"[TLS Engine] curl_cffi Chrome-Impersonation: {'READY ✓' if HAS_CURL_CFFI else 'fallback'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'}")
+    log(f"[TLS Engine] curl_cffi: {'READY ✓' if HAS_CURL_CFFI else 'off'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'} | Mumbai Relay: {'READY ✓' if eff_proxy else 'off'}")
     fetcher = AdaptiveFetcher(
         session,
         sig,
@@ -1754,7 +1764,7 @@ async def run_upload_job(
     ext_batch_id = (cfg.get("batch_id") or "").strip()
     ext_video_id = (cfg.get("video_id") or "").strip()
     extra_ids = (cfg.get("extra_ids") or "").strip()
-    proxy_base = (cfg.get("proxy_base") or "").strip()
+    proxy_base = (cfg.get("proxy_base") or os.environ.get("PROXY_BASE") or "").strip().rstrip("/")
     clear_keys_raw = cfg.get("clear_keys") or ""
     start_hint = (cfg.get("start_ts") or "").strip()
     msm_callback = (cfg.get("msm_callback_url") or "").strip()
