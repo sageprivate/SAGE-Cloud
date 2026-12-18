@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 import aiohttp
@@ -734,6 +735,452 @@ async def download_hls_to_mp4(
     return mp4_path, chosen_label
 
 
+
+# ============================================================================
+# NATIVE CLEARKEY DASH (.mpd) DOWNLOADER & CENC DECRYPTOR (PWRATNA PARITY!)
+#   - Parses ISO-DASH .mpd (SegmentTemplate SegmentTimeline / duration / SegmentList / BaseURL)
+#   - Downloads video (480p target) + audio (Hindi preferred) in parallel via AdaptiveFetcher (Chrome-TLS)
+#   - Matches exact per-track CENC key from XML default_KID or MP4 `tenc` box
+#   - Decrypts via `ffmpeg -decryption_key <hex>` & muxes into universal seekable +faststart MP4!
+# ============================================================================
+def parse_clear_keys(raw) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not raw:
+        return out
+    def add(k: str, v: str):
+        kk = re.sub(r"[^0-9a-f]", "", str(k or "").lower())
+        vv = re.sub(r"[^0-9a-f]", "", str(v or "").lower())
+        if len(kk) == 32 and len(vv) == 32:
+            out[kk] = vv
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            add(k, v)
+        return out
+    s = str(raw).strip()
+    if s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    add(k, v)
+                return out
+        except Exception:
+            pass
+    for part in re.split(r"[\n,;]+", s):
+        part = part.strip()
+        if ":" in part:
+            k, v = part.split(":", 1)
+            add(k, v)
+    return out
+
+
+def parse_iso8601_duration(dur_str: str) -> float:
+    if not dur_str:
+        return 0.0
+    m = re.match(r"^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?$", str(dur_str).strip(), re.I)
+    if not m:
+        return 0.0
+    days = float(m.group(1) or 0)
+    hrs = float(m.group(2) or 0)
+    mins = float(m.group(3) or 0)
+    secs = float(m.group(4) or 0)
+    return days * 86400.0 + hrs * 3600.0 + mins * 60.0 + secs
+
+
+def extract_tenc_kid(init_bytes: bytes) -> str:
+    """Read 16-byte default_KID from ISO-BMFF `tenc` box inside MP4 init segment."""
+    if not init_bytes or len(init_bytes) < 32:
+        return ""
+    pos = init_bytes.find(b"tenc")
+    while pos >= 4:
+        kid_start = pos + 12
+        kid_end = pos + 28
+        if kid_end <= len(init_bytes):
+            kid_hex = init_bytes[kid_start:kid_end].hex().lower()
+            if kid_hex != "0" * 32:
+                return kid_hex
+        pos = init_bytes.find(b"tenc", pos + 4)
+    return ""
+
+
+def _local_tag(el) -> str:
+    tag = str(el.tag or "")
+    return tag.split("}", 1)[1] if "}" in tag else tag
+
+
+def _find_children(el, name: str):
+    return [c for c in el if _local_tag(c) == name]
+
+
+def _find_child(el, name: str):
+    for c in el:
+        if _local_tag(c) == name:
+            return c
+    return None
+
+
+def _expand_dash_template(tmpl: str, rep_id: str, bw: int, number: int = 0, seg_time: int = 0) -> str:
+    s = str(tmpl or "")
+    s = s.replace("$RepresentationID$", str(rep_id))
+    s = s.replace("$Bandwidth$", str(bw))
+
+    def _fmt_num(m):
+        fmt_spec = m.group(1) or ""
+        if fmt_spec:
+            try:
+                return fmt_spec % number
+            except Exception:
+                pass
+        return str(number)
+
+    def _fmt_time(m):
+        fmt_spec = m.group(1) or ""
+        if fmt_spec:
+            try:
+                return fmt_spec % seg_time
+            except Exception:
+                pass
+        return str(seg_time)
+
+    s = re.sub(r"\$Number(%[^$]+)?\$", _fmt_num, s)
+    s = re.sub(r"\$Time(%[^$]+)?\$", _fmt_time, s)
+    s = s.replace("$$", "$")
+    return s
+
+
+def _extract_kid_from_xml(elems) -> str:
+    for el in elems:
+        if el is None:
+            continue
+        for cp in _find_children(el, "ContentProtection"):
+            for k, v in cp.attrib.items():
+                if k.lower().endswith("default_kid"):
+                    clean = re.sub(r"[^0-9a-f]", "", str(v).lower())
+                    if len(clean) == 32:
+                        return clean
+    return ""
+
+
+def parse_dash_mpd(xml_text: str, mpd_url: str, target_quality: str = "480p") -> dict:
+    root = ET.fromstring(xml_text.strip())
+    total_dur = parse_iso8601_duration(root.attrib.get("mediaPresentationDuration", ""))
+    mpd_base = mpd_url.split("?")[0]
+    root_bu = _find_child(root, "BaseURL")
+    if root_bu is not None and (root_bu.text or "").strip():
+        mpd_base = urljoin(mpd_base, root_bu.text.strip())
+
+    periods = _find_children(root, "Period")
+    if not periods:
+        raise RuntimeError("DASH .mpd contains no Period elements")
+    period = periods[0]
+    p_dur = parse_iso8601_duration(period.attrib.get("duration", ""))
+    if p_dur > 0:
+        total_dur = p_dur
+    p_bu = _find_child(period, "BaseURL")
+    p_base = urljoin(mpd_base, p_bu.text.strip()) if (p_bu is not None and (p_bu.text or "").strip()) else mpd_base
+
+    video_reps = []
+    audio_reps = []
+
+    for aset in _find_children(period, "AdaptationSet"):
+        mime = (aset.attrib.get("mimeType") or "").lower()
+        ctype = (aset.attrib.get("contentType") or "").lower()
+        lang = (aset.attrib.get("lang") or "").lower()
+        a_bu = _find_child(aset, "BaseURL")
+        a_base = urljoin(p_base, a_bu.text.strip()) if (a_bu is not None and (a_bu.text or "").strip()) else p_base
+        a_tmpl = _find_child(aset, "SegmentTemplate")
+        a_list = _find_child(aset, "SegmentList")
+
+        for rep in _find_children(aset, "Representation"):
+            r_mime = (rep.attrib.get("mimeType") or mime).lower()
+            r_id = rep.attrib.get("id") or ""
+            bw = int(rep.attrib.get("bandwidth") or 0)
+            height = int(rep.attrib.get("height") or aset.attrib.get("height") or 0)
+            r_bu = _find_child(rep, "BaseURL")
+            r_base = urljoin(a_base, r_bu.text.strip()) if (r_bu is not None and (r_bu.text or "").strip()) else a_base
+            r_tmpl = _find_child(rep, "SegmentTemplate")
+            r_list = _find_child(rep, "SegmentList")
+            kid = _extract_kid_from_xml([rep, aset])
+
+            init_url = ""
+            seg_urls = []
+            eff_tmpl = r_tmpl if r_tmpl is not None else a_tmpl
+            eff_list = r_list if r_list is not None else a_list
+
+            if eff_tmpl is not None:
+                merged_attr = dict(a_tmpl.attrib if a_tmpl is not None else {})
+                if r_tmpl is not None:
+                    merged_attr.update(r_tmpl.attrib)
+                init_t = merged_attr.get("initialization", "")
+                media_t = merged_attr.get("media", "")
+                timescale = int(merged_attr.get("timescale") or 1)
+                start_num = int(merged_attr.get("startNumber") or 1)
+                seg_dur = int(merged_attr.get("duration") or 0)
+
+                if init_t:
+                    init_url = urljoin(r_base, _expand_dash_template(init_t, r_id, bw, start_num, 0))
+
+                timeline = _find_child(eff_tmpl, "SegmentTimeline")
+                if timeline is None and a_tmpl is not None:
+                    timeline = _find_child(a_tmpl, "SegmentTimeline")
+
+                if timeline is not None and media_t:
+                    cur_t = 0
+                    cur_n = start_num
+                    s_nodes = _find_children(timeline, "S")
+                    for idx_s, s_el in enumerate(s_nodes):
+                        if "t" in s_el.attrib:
+                            cur_t = int(s_el.attrib["t"])
+                        d_val = int(s_el.attrib.get("d") or seg_dur or 0)
+                        r_val = int(s_el.attrib.get("r") or 0)
+                        if d_val <= 0:
+                            continue
+                        if r_val < 0:
+                            if idx_s + 1 < len(s_nodes) and "t" in s_nodes[idx_s + 1].attrib:
+                                next_t = int(s_nodes[idx_s + 1].attrib["t"])
+                                count = max(1, (next_t - cur_t) // d_val)
+                            elif total_dur > 0:
+                                rem_ticks = max(d_val, int(total_dur * timescale) - cur_t)
+                                count = max(1, math.ceil(rem_ticks / d_val))
+                            else:
+                                count = 1
+                        else:
+                            count = r_val + 1
+                        for _ in range(count):
+                            seg_urls.append(urljoin(r_base, _expand_dash_template(media_t, r_id, bw, cur_n, cur_t)))
+                            cur_t += d_val
+                            cur_n += 1
+                    if total_dur <= 0 and timescale > 0 and cur_t > 0:
+                        total_dur = cur_t / timescale
+                elif seg_dur > 0 and media_t and total_dur > 0:
+                    seg_sec = seg_dur / max(1, timescale)
+                    count = max(1, math.ceil(total_dur / max(0.2, seg_sec)))
+                    for i in range(count):
+                        n = start_num + i
+                        seg_urls.append(urljoin(r_base, _expand_dash_template(media_t, r_id, bw, n, i * seg_dur)))
+            elif eff_list is not None:
+                init_el = _find_child(eff_list, "Initialization")
+                if init_el is not None and init_el.attrib.get("sourceURL"):
+                    init_url = urljoin(r_base, init_el.attrib["sourceURL"])
+                for su in _find_children(eff_list, "SegmentURL"):
+                    m_url = su.attrib.get("media")
+                    if m_url:
+                        seg_urls.append(urljoin(r_base, m_url))
+            elif r_bu is not None and (r_bu.text or "").strip():
+                seg_urls.append(r_base)
+
+            if not seg_urls:
+                continue
+
+            entry = {
+                "id": r_id,
+                "height": height,
+                "bw": bw,
+                "lang": lang,
+                "kid": kid,
+                "init_url": init_url,
+                "segments": seg_urls,
+            }
+            if ctype == "video" or r_mime.startswith("video/") or height > 0:
+                video_reps.append(entry)
+            elif ctype == "audio" or r_mime.startswith("audio/"):
+                audio_reps.append(entry)
+
+    if not video_reps:
+        raise RuntimeError("No video representations found in DASH .mpd")
+
+    target_h = int(re.sub(r"[^0-9]", "", str(target_quality or "")) or 480)
+    exact = [v for v in video_reps if v["height"] == target_h]
+    if exact:
+        best_v = sorted(exact, key=lambda x: x["bw"], reverse=True)[0]
+    else:
+        below = [v for v in video_reps if 0 < v["height"] <= target_h]
+        if below:
+            best_v = sorted(below, key=lambda x: (x["height"], x["bw"]), reverse=True)[0]
+        else:
+            best_v = sorted(video_reps, key=lambda x: abs((x["height"] or 480) - target_h))[0]
+
+    best_a = None
+    if audio_reps:
+        hi = [a for a in audio_reps if a["lang"].startswith("hi")]
+        pool = hi if hi else audio_reps
+        best_a = sorted(pool, key=lambda x: x["bw"], reverse=True)[0]
+
+    chosen_label = f"{best_v['height']}p" if best_v["height"] else target_quality
+    return {
+        "video": best_v,
+        "audio": best_a,
+        "duration": total_dur,
+        "label": chosen_label,
+    }
+
+
+def _pick_key_for_track(clear_keys: dict[str, str], xml_kid: str, init_bytes: bytes | None) -> str:
+    if not clear_keys:
+        return ""
+    if xml_kid and xml_kid in clear_keys:
+        return clear_keys[xml_kid]
+    tenc_kid = extract_tenc_kid(init_bytes or b"")
+    if tenc_kid and tenc_kid in clear_keys:
+        return clear_keys[tenc_kid]
+    return next(iter(clear_keys.values()))
+
+
+async def download_dash_to_mp4(
+    session: aiohttp.ClientSession,
+    url: str,
+    target_quality: str,
+    work_dir: str,
+    clear_keys_raw="",
+    proxy_base: str = "",
+    relay_key: str = "",
+    msm_origin: str = "",
+) -> tuple[str, str]:
+    sig = extract_cf_sig(url)
+    clear_keys = parse_clear_keys(clear_keys_raw)
+    exp_sec = get_sig_expiry_sec(sig)
+    if exp_sec > 0:
+        log(f"[Info] DASH CloudFront signature remaining: {(exp_sec - time.time()) / 60:.1f} min")
+
+    eff_msm = (msm_origin or "").strip().rstrip("/")
+    log(
+        f"[DASH Engine] ClearKeys: {len(clear_keys)} key(s) | "
+        f"Chrome-TLS: {'READY ✓' if HAS_CURL_CFFI else 'fallback'} | "
+        f"Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'}"
+    )
+    fetcher = AdaptiveFetcher(
+        session,
+        sig,
+        "",
+        proxy_base=proxy_base,
+        relay_key=relay_key,
+        msm_origin=eff_msm,
+    )
+
+    try:
+        log("[Step 1/4] Fetching DASH .mpd manifest...")
+        mpd_xml = await fetcher.fetch(url, as_text=True, retries=4, timeout_sec=30)
+        if "<MPD" not in mpd_xml and "<mpd" not in mpd_xml.lower():
+            raise RuntimeError("URL did not return a valid DASH .mpd XML manifest")
+
+        parsed = parse_dash_mpd(mpd_xml, url, target_quality)
+        v_track = parsed["video"]
+        a_track = parsed["audio"]
+        chosen_label = parsed["label"]
+        log(
+            f"[Step 2/4] DASH tracks ready: Video {chosen_label} ({len(v_track['segments'])} segs)"
+            + (f" + Audio ({len(a_track['segments'])} segs)" if a_track else " (muxed)")
+            + f" · ~{round(parsed['duration'] / 60)} min"
+        )
+
+        async def fetch_track_to_file(track: dict, tag: str) -> tuple[str, bytes | None]:
+            init_b = await fetcher.fetch(track["init_url"], as_text=False, retries=6, timeout_sec=30) if track.get("init_url") else None
+            segs = track["segments"]
+            total = len(segs)
+            t_dir = os.path.join(work_dir, f"dash_{tag}")
+            os.makedirs(t_dir, exist_ok=True)
+            q: asyncio.Queue = asyncio.Queue()
+            for idx, su in enumerate(segs):
+                q.put_nowait((idx, su))
+
+            state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "hash_counts": {}}
+            max_skips = min(15, max(5, int(total * 0.02)))
+            workers_n = min(4 if total <= 220 else HLS_BASE_WORKERS, total)
+            seg_to = 60 if total <= 220 else 30
+            log_step = 25 if total <= 220 else 200
+
+            async def worker(wid: int):
+                while True:
+                    if fetcher.throttle_level >= 2 and wid >= 2:
+                        await asyncio.sleep(0.5)
+                        if q.empty():
+                            break
+                        continue
+                    try:
+                        idx, su = q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    try:
+                        buf = await fetcher.fetch(su, as_text=False, retries=6, timeout_sec=seg_to)
+                        if len(buf) > 50 * 1024:
+                            seg_h = hashlib.sha256(buf[:65536] + buf[-16384:]).hexdigest()[:16]
+                            cnt_h = state["hash_counts"].get(seg_h, 0) + 1
+                            state["hash_counts"][seg_h] = cnt_h
+                            if cnt_h >= 3:
+                                raise RuntimeError(f"ANTI-DECOY ABORT: {cnt_h} identical {tag} segments ({fmt_bytes(len(buf))})")
+                        state["consec_fail"] = 0
+                        state["bytes"] += len(buf)
+                        with open(os.path.join(t_dir, f"{idx:06d}.m4s"), "wb") as fh:
+                            fh.write(buf)
+                        state["done"] += 1
+                        if state["done"] % log_step == 0 or (state["done"] + state["skipped"]) == total:
+                            log(f"  [DASH-{tag}] {state['done']}/{total} ({fmt_bytes(state['bytes'])}, route={fetcher.preferred_route})")
+                    except Exception as err:
+                        if "ANTI-DECOY ABORT" in str(err):
+                            raise
+                        state["consec_fail"] += 1
+                        state["skipped"] += 1
+                        log(f"  [Warn] DASH-{tag} #{idx} failed: {err}")
+                        if state["consec_fail"] >= 8 or state["skipped"] > max_skips:
+                            raise RuntimeError(f"DASH-{tag} aborted at #{idx} ({state['done']}/{total} ok): {err}")
+                    finally:
+                        q.task_done()
+
+            await asyncio.gather(*(worker(i) for i in range(workers_n)))
+
+            enc_path = os.path.join(work_dir, f"enc_{tag}.mp4")
+            with open(enc_path, "wb") as out_f:
+                if init_b:
+                    out_f.write(init_b)
+                for i in range(total):
+                    p = os.path.join(t_dir, f"{i:06d}.m4s")
+                    if os.path.exists(p):
+                        with open(p, "rb") as in_f:
+                            shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+                        os.remove(p)
+            return enc_path, init_b
+
+        enc_v_path, init_v = await fetch_track_to_file(v_track, "vid")
+        enc_a_path, init_a = (await fetch_track_to_file(a_track, "aud")) if a_track else ("", None)
+    finally:
+        await fetcher.close()
+
+    def decrypt_if_needed(enc_path: str, xml_kid: str, init_b: bytes | None, label: str) -> str:
+        key_hex = _pick_key_for_track(clear_keys, xml_kid, init_b)
+        if not key_hex:
+            return enc_path
+        dec_path = enc_path.replace("enc_", "dec_")
+        cand_keys = [key_hex] + [v for v in clear_keys.values() if v != key_hex]
+        last_err = ""
+        for k_try in cand_keys:
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-decryption_key", k_try, "-i", enc_path, "-c", "copy", dec_path]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and os.path.exists(dec_path) and os.path.getsize(dec_path) > 1024:
+                os.remove(enc_path)
+                log(f"  [Decrypt ✓] DASH-{label} decrypted cleanly with ClearKey")
+                return dec_path
+            last_err = (res.stderr or "")[:180]
+        raise RuntimeError(f"FFmpeg ClearKey decryption failed for {label}: {last_err}")
+
+    log("[Step 3/4] Decrypting & muxing seekable MP4 (+faststart)...")
+    dec_v_path = decrypt_if_needed(enc_v_path, v_track.get("kid", ""), init_v, "vid")
+    dec_a_path = decrypt_if_needed(enc_a_path, a_track.get("kid", ""), init_a, "aud") if enc_a_path else ""
+
+    mp4_path = os.path.join(work_dir, "final.mp4")
+    if dec_a_path:
+        mux_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", dec_v_path, "-i", dec_a_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+    else:
+        mux_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", dec_v_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+    subprocess.run(mux_cmd, check=True)
+    for p in (dec_v_path, dec_a_path):
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    return mp4_path, chosen_label
+
+
 async def probe_direct_url(session: aiohttp.ClientSession, url: str) -> tuple[int, bool]:
     headers = {"User-Agent": random.choice(UA_POOL), "Accept": "*/*"}
     try:
@@ -1256,6 +1703,7 @@ async def run_upload_job(
     ext_video_id = (cfg.get("video_id") or "").strip()
     extra_ids = (cfg.get("extra_ids") or "").strip()
     proxy_base = (cfg.get("proxy_base") or "").strip()
+    clear_keys_raw = cfg.get("clear_keys") or ""
     start_hint = (cfg.get("start_ts") or "").strip()
     msm_callback = (cfg.get("msm_callback_url") or "").strip()
     ext_key = build_ext_key(ext_batch_id, ext_video_id)
@@ -1312,14 +1760,15 @@ async def run_upload_job(
             log("[Relay Bridge] Routed playlist fetch through MSM Study /g/relay-fetch ✓")
 
         src_low = source_url.lower()
-        is_hls = (
+        is_dash = ".mpd" in src_low or bool(parse_clear_keys(clear_keys_raw))
+        is_hls = (not is_dash) and (
             ".m3u8" in src_low
             or "m3u8" in src_low
             or "/g/relay-fetch" in src_low
             or "/api/fetch" in src_low
             or "/g/fetch" in src_low
         )
-        if not is_hls and not re.search(r"\.(mp4|mkv|webm|mov)(\?|$)", src_low):
+        if not is_dash and not is_hls and not re.search(r"\.(mp4|mkv|webm|mov)(\?|$)", src_low):
             try:
                 p_hdrs = {"User-Agent": random.choice(UA_POOL), "Accept": "*/*", "Range": "bytes=0-63"}
                 if msm_relay_key and "/api/" in src_low:
@@ -1327,12 +1776,25 @@ async def run_upload_job(
                 async with http.get(source_url, headers=p_hdrs, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=15)) as pr:
                     ct = (pr.headers.get("Content-Type") or "").lower()
                     head_b = await pr.content.read(64)
-                    if "mpegurl" in ct or head_b.lstrip().startswith(b"#EXTM3U"):
+                    if "dash+xml" in ct or b"<MPD" in head_b or b"<mpd" in head_b.lower():
+                        is_dash = True
+                    elif "mpegurl" in ct or head_b.lstrip().startswith(b"#EXTM3U"):
                         is_hls = True
             except Exception:
                 pass
 
-        if is_hls:
+        if is_dash:
+            mp4_path, chosen_q = await download_dash_to_mp4(
+                http,
+                source_url,
+                quality,
+                work_dir,
+                clear_keys_raw=clear_keys_raw,
+                proxy_base=proxy_base,
+                relay_key=msm_relay_key,
+                msm_origin=msm_origin_env,
+            )
+        elif is_hls:
             mp4_path, chosen_q = await download_hls_to_mp4(
                 http,
                 source_url,
@@ -1532,6 +1994,7 @@ async def main():
         "batch_id": os.environ.get("EXT_BATCH_ID", ""),
         "extra_ids": os.environ.get("EXTRA_IDS", ""),
         "proxy_base": os.environ.get("PROXY_BASE", ""),
+        "clear_keys": os.environ.get("CLEAR_KEYS", ""),
         "msm_callback_url": os.environ.get("MSM_CALLBACK_URL", ""),
     }
     res = await run_upload_job(cfg)

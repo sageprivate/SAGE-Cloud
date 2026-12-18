@@ -91,7 +91,7 @@ async def main():
     msm_origin = os.environ.get("MSM_ORIGIN", "").strip().rstrip("/")
     msm_relay_key = os.environ.get("MSM_RELAY_KEY", "").strip()
     batch_ids = parse_batch_ids(os.environ.get("AUTO_BATCH_IDS", ""))
-    max_per_run = max(1, min(6, int(os.environ.get("MAX_PER_RUN", "3") or "3")))
+    max_per_run = max(1, min(4, int(os.environ.get("MAX_PER_RUN", "2") or "2")))
     mode = (os.environ.get("UPLOAD_MODE", "dual") or "dual").strip().lower()
     quality = (os.environ.get("TARGET_QUALITY", "480p") or "480p").strip()
 
@@ -187,6 +187,7 @@ async def main():
                 v_id = str(item.get("videoId") or "").strip()
                 extra_ids = ",".join(str(x) for x in (item.get("extraIds") or []) if x)
                 src_url = str(item.get("streamUrl") or "").strip()
+                clear_keys = str(item.get("clearKeys") or "").strip()
                 start_ts = str(item.get("startTimeUnix") or "").strip()
 
                 if not src_url:
@@ -215,6 +216,7 @@ async def main():
                             "video_id": v_id,
                             "extra_ids": extra_ids,
                             "proxy_base": item.get("proxyBase") or proxy_base,
+                            "clear_keys": clear_keys,
                             "start_ts": start_ts,
                             "msm_callback_url": f"{msm_origin}/g/marya-save",
                         },
@@ -228,8 +230,8 @@ async def main():
                     results.append({"title": title, "status": "failed", "error": str(err)[:160]})
 
                 if i + 1 < len(batch_slice):
-                    log("[Cooldown] Sleeping 15s before next lecture (anti-FloodWait)...")
-                    await asyncio.sleep(15)
+                    log("[Cooldown] Sleeping 25s before next lecture (safe anti-FloodWait)...")
+                    await asyncio.sleep(25)
         finally:
             if pool is not None:
                 await pool.close()
