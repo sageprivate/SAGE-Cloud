@@ -45,6 +45,11 @@ on:
         required: false
         default: ""
         type: string
+      clear_keys:
+        description: "Optional DASH ClearKeys (kid:key,kid2:key2)"
+        required: false
+        default: ""
+        type: string
       msm_callback_url:
         description: "Optional MSM Study D1 Callback URL"
         required: false
@@ -117,5 +122,6 @@ jobs:
           EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
           EXTRA_IDS: ${{ github.event.inputs.extra_ids }}
           PROXY_BASE: ${{ github.event.inputs.proxy_base }}
+          CLEAR_KEYS: ${{ github.event.inputs.clear_keys }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py
