@@ -441,6 +441,7 @@ export async function onRequest(context) {
     const videoId = String(body.video_id || body.videoId || "").trim();
     const extraIds = String(body.extra_ids || body.extraIds || "").trim();
     const proxyBase = String(body.proxy_base || body.proxyBase || "").trim();
+    const clearKeys = String(body.clear_keys || body.clearKeys || "").trim().slice(0, 600);
     const msmCallbackUrl = String(body.msm_callback_url || body.msmCallbackUrl || "").trim();
     const forceReupload = body.force === true;
     const extKey = buildExtKey(batchId, videoId, body.ext_key);
@@ -501,6 +502,7 @@ export async function onRequest(context) {
           batch_id: batchId,
           extra_ids: extraIds,
           proxy_base: proxyBase,
+          clear_keys: clearKeys,
           msm_callback_url: msmCallbackUrl,
         },
       }),
