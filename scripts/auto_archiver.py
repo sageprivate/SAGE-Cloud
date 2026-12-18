@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — Automatic Scheduled Lecture Archiver + Live DVR Lock (v1.2)
-- Calls MSM Study GET /g/archiver-scan?batches=... (with X-MSM-Relay-Key)
+S.A.G.E Cloud — Automatic Scheduled Lecture Archiver + Live DVR Lock (v1.3)
+- Scans 1 batch per HTTP call to MSM Study GET /g/archiver-scan (eliminates 45s multi-batch TimeoutError!)
+- 90s per-batch timeout + 1 auto-retry + per-batch fault isolation (1 slow batch never breaks others)
 - Live classes -> auto DVR Capture Lock in MSM Study D1
 - Ended classes -> sequential archive (3x Bot HTTPS for 19 MB chunks + Initialized MTProto for Full 2-Hr TG video)
 - Resilient Dual Mode: even if TG_STRING_SESSION ever expires, Bot chunks & MSM Study D1 backups STILL succeed!
@@ -29,7 +30,60 @@ from sage_mtproto_upload import (
 
 def parse_batch_ids(raw: str) -> list[str]:
     parts = re.split(r"[\s,;]+", str(raw or "").strip())
-    return [p.strip() for p in parts if len(p.strip()) >= 6]
+    seen = []
+    for p in parts:
+        c = p.strip()
+        if len(c) >= 6 and c not in seen:
+            seen.append(c)
+    return seen
+
+
+async def scan_single_batch(
+    http: aiohttp.ClientSession,
+    msm_origin: str,
+    msm_relay_key: str,
+    batch_id: str,
+    max_need: int,
+    idx: int,
+    total_batches: int,
+) -> dict | None:
+    qs = urlencode({"batches": batch_id, "max": str(max(1, max_need))})
+    scan_url = f"{msm_origin}/g/archiver-scan?{qs}"
+
+    for attempt in range(1, 3):
+        t_b = time.time()
+        try:
+            async with http.get(
+                scan_url,
+                headers={"X-MSM-Relay-Key": msm_relay_key, "Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=90, sock_connect=15, sock_read=85),
+            ) as resp:
+                if resp.status >= 500 and attempt == 1:
+                    log(f"  [Scan {idx}/{total_batches}] Transient HTTP {resp.status} ({time.time() - t_b:.1f}s) — retrying once...")
+                    await asyncio.sleep(3)
+                    continue
+                if resp.status >= 400:
+                    log(f"  [Scan {idx}/{total_batches}] Skipped (HTTP {resp.status} in {time.time() - t_b:.1f}s)")
+                    return None
+                data = await resp.json(content_type=None)
+                if isinstance(data, dict):
+                    log(
+                        f"  [Scan {idx}/{total_batches}] OK in {time.time() - t_b:.1f}s | "
+                        f"Live: {len(data.get('liveLocked') or [])} | "
+                        f"Backed: {int(data.get('alreadyBackedUp') or 0)} | "
+                        f"Pending: {len(data.get('pending') or [])}"
+                    )
+                    return data
+                return None
+        except (asyncio.TimeoutError, aiohttp.ClientError) as err:
+            err_lbl = type(err).__name__
+            if attempt == 1:
+                log(f"  [Scan {idx}/{total_batches}] {err_lbl} after {time.time() - t_b:.1f}s — retrying once...")
+                await asyncio.sleep(3)
+                continue
+            log(f"  [Scan {idx}/{total_batches}] Failed after retry ({err_lbl} in {time.time() - t_b:.1f}s) — continuing safely.")
+            return None
+    return None
 
 
 async def main():
@@ -56,28 +110,49 @@ async def main():
         log("[Auto-Archiver] AUTO_BATCH_IDS secret is empty. Add comma-separated batch IDs to enable auto-archiving.")
         return
 
-    log(f"[Auto-Archiver] Scanning {len(batch_ids)} configured batch(es) (max {max_per_run}/run, mode={mode}, quality={quality})...")
+    log(f"[Auto-Archiver] Scanning {len(batch_ids)} configured batch(es) sequentially (max {max_per_run}/run, mode={mode}, quality={quality})...")
 
     connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as http:
-        qs = urlencode({"batches": ",".join(batch_ids), "max": str(max_per_run)})
-        scan_url = f"{msm_origin}/g/archiver-scan?{qs}"
+        live_locked = []
+        already_backed = 0
+        pending = []
+        seen_pending_keys = set()
+        proxy_base = ""
+        scanned_ok = 0
 
-        async with http.get(
-            scan_url,
-            headers={"X-MSM-Relay-Key": msm_relay_key, "Accept": "application/json"},
-            timeout=aiohttp.ClientTimeout(total=45),
-        ) as resp:
-            if resp.status >= 400:
-                raise RuntimeError(f"MSM Study archiver scan failed (HTTP {resp.status})")
-            scan = await resp.json(content_type=None)
+        for b_idx, b_id in enumerate(batch_ids, 1):
+            remaining_slots = max(1, max_per_run - len(pending))
+            scan = await scan_single_batch(
+                http,
+                msm_origin,
+                msm_relay_key,
+                b_id,
+                remaining_slots,
+                b_idx,
+                len(batch_ids),
+            )
+            if not scan:
+                continue
+            scanned_ok += 1
+            if not proxy_base:
+                proxy_base = (scan.get("proxyBase") or "").strip()
+            already_backed += int(scan.get("alreadyBackedUp") or 0)
+            for lv in (scan.get("liveLocked") or []):
+                live_locked.append(lv)
+            for item in (scan.get("pending") or []):
+                if len(pending) >= max_per_run:
+                    break
+                pk = f"{item.get('batchId') or ''}:{item.get('videoId') or ''}"
+                if pk in seen_pending_keys:
+                    continue
+                seen_pending_keys.add(pk)
+                pending.append(item)
 
-        live_locked = scan.get("liveLocked") or []
-        already_backed = int(scan.get("alreadyBackedUp") or 0)
-        pending = scan.get("pending") or []
-        proxy_base = (scan.get("proxyBase") or "").strip()
-
-        log(f"[Scan Result] Live DVR-Locked: {len(live_locked)} | Already in D1: {already_backed} | Pending Archive: {len(pending)}")
+        log(
+            f"[Scan Summary] Batches OK: {scanned_ok}/{len(batch_ids)} | "
+            f"Live DVR-Locked: {len(live_locked)} | Already in D1: {already_backed} | Pending Archive: {len(pending)}"
+        )
         for lv in live_locked:
             log(f"  [LIVE LOCKED ✓] {lv.get('title')}")
 
@@ -130,6 +205,7 @@ async def main():
                             "full_channel": full_channel,
                             "sage_url": sage_url,
                             "sage_key": sage_key,
+                            "msm_origin": msm_origin,
                             "msm_relay_key": msm_relay_key,
                             "source_url": src_url,
                             "title": title,
@@ -163,6 +239,7 @@ async def main():
         elapsed = int(time.time() - t0)
         md = [
             f"## 🤖 S.A.G.E Cloud Auto-Archiver Report (`{elapsed}s`)",
+            f"- **Batches Scanned:** `{scanned_ok}/{len(batch_ids)}`",
             f"- **Live Classes DVR-Locked:** `{len(live_locked)}`",
             f"- **Already Backed Up in MSM D1:** `{already_backed}`",
             f"- **Processed This Cycle:** `{len(results)}` (`{effective_mode}`)",

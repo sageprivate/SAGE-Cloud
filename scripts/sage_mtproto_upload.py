@@ -228,9 +228,23 @@ class AdaptiveFetcher:
             ua = UA_POOL[attempt % len(UA_POOL)]
             hit_403 = False
 
-            target_host = urlparse(signed).netloc.lower()
-            is_relay_target = bool(self.relay_host and self.relay_key and target_host == self.relay_host)
-            route_list = [self._routes()[0]] if is_relay_target else self._routes()
+            parsed_t = urlparse(signed)
+            target_host = parsed_t.netloc.lower()
+            target_path_low = parsed_t.path.lower()
+            is_msm_relay_path = "/g/relay-fetch" in target_path_low
+            is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host)))
+            is_cf_target = "cloudfront.net" in target_host
+
+            if is_relay_target:
+                route_list = [{"name": "msm-relay", "referer": "", "origin": "", "proxy": ""}]
+            elif not is_cf_target:
+                # Non-CloudFront CDN (/api/fetch chunks): try clean headers FIRST (no fake PW Origin/Referer!)
+                base_r = self._routes()
+                clean_first = [r for r in base_r if r["name"] == "direct-clean"]
+                others = [r for r in base_r if r["name"] != "direct-clean"]
+                route_list = clean_first + others
+            else:
+                route_list = self._routes()
 
             for r in route_list:
                 req_url = (
@@ -240,7 +254,7 @@ class AdaptiveFetcher:
                 )
                 req_host = urlparse(req_url).netloc.lower()
                 headers = {"User-Agent": ua, "Accept": "*/*"}
-                if self.relay_host and self.relay_key and req_host == self.relay_host:
+                if self.relay_key and (is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
                     headers["X-MSM-Relay-Key"] = self.relay_key
                 elif r["referer"]:
                     headers["Referer"] = r["referer"]
@@ -417,7 +431,8 @@ async def download_hls_to_mp4(
     )
     log("[Step 1/4] Fetching HLS playlist...")
     media_url = url
-    media_text = await fetcher.fetch(media_url, as_text=True, retries=6)
+    pl_timeout = 45 if is_relay_fetch else 30
+    media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=pl_timeout)
     if not media_text.lstrip().startswith("#EXTM3U"):
         raise RuntimeError("URL did not return a valid #EXTM3U playlist")
 
@@ -426,12 +441,13 @@ async def download_hls_to_mp4(
         media_url, chosen_label = parse_master_m3u8(media_text, media_url, target_quality)
         if not fetcher.sig:
             fetcher.sig = extract_cf_sig(media_url)
-        media_text = await fetcher.fetch(media_url, as_text=True, retries=6)
+        media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=35)
 
     parsed = parse_media_m3u8(media_text, media_url)
 
-    # Full-Class Live DVR Window Expander
-    if (not parsed["has_endlist"] and len(parsed["segments"]) < 60) or len(parsed["segments"]) <= 20:
+    # Full-Class Live DVR Window Expander (CloudFront .m3u8 only — never mutate /g/relay-fetch or /api/fetch!)
+    is_dynamic_fetch_url = any(k in media_url.lower() for k in ("/g/relay-fetch", "/api/fetch"))
+    if not is_dynamic_fetch_url and ((not parsed["has_endlist"] and len(parsed["segments"]) < 60) or len(parsed["segments"]) <= 20):
         log(f"[HLS] Expanding Live DVR window (initial {len(parsed['segments'])} segments)...")
         now_s = int(time.time())
         probes = [x for x in [start_unix, str(now_s - 12 * 3600), str(now_s - 6 * 3600), str(now_s - 3 * 3600)] if x]
@@ -461,17 +477,24 @@ async def download_hls_to_mp4(
     if total == 0:
         raise RuntimeError("HLS playlist mein koi segments nahi mile.")
 
-    log(f"[Step 2/4] Downloading {total} segments (~{round(parsed['total_dur'] / 60)} min) @ {HLS_BASE_WORKERS}x adaptive...")
+    is_big_chunk_mode = total <= 220 or is_dynamic_fetch_url
+    active_workers = min(4 if is_big_chunk_mode else HLS_BASE_WORKERS, total)
+    seg_timeout_sec = 65 if is_big_chunk_mode else 30
+    log_step = 15 if total <= 220 else 200
+    log(
+        f"[Step 2/4] Downloading {total} segments (~{round(parsed['total_dur'] / 60)} min) "
+        f"@ {active_workers}x {'big-chunk' if is_big_chunk_mode else 'adaptive'} (timeout={seg_timeout_sec}s)..."
+    )
     key_cache: dict[str, bytes] = {}
     key_lock = asyncio.Lock()
 
     async def get_aes_key(uri: str) -> bytes:
         async with key_lock:
             if uri not in key_cache:
-                key_cache[uri] = await fetcher.fetch(uri, as_text=False, retries=6)
+                key_cache[uri] = await fetcher.fetch(uri, as_text=False, retries=6, timeout_sec=30)
             return key_cache[uri]
 
-    init_bytes = await fetcher.fetch(parsed["init_map"], as_text=False, retries=6) if parsed["init_map"] else None
+    init_bytes = await fetcher.fetch(parsed["init_map"], as_text=False, retries=6, timeout_sec=30) if parsed["init_map"] else None
 
     seg_dir = os.path.join(work_dir, "segs")
     os.makedirs(seg_dir, exist_ok=True)
@@ -479,8 +502,8 @@ async def download_hls_to_mp4(
     for s in segs:
         queue.put_nowait(s)
 
-    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0}
-    max_skips = min(15, max(5, int(total * 0.01)))
+    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b""}
+    max_skips = min(15, max(5, int(total * 0.02)))
 
     async def worker(wid: int):
         while True:
@@ -489,7 +512,7 @@ async def download_hls_to_mp4(
                 if queue.empty():
                     break
                 continue
-            if fetcher.throttle_level == 1 and wid >= 6:
+            if fetcher.throttle_level == 1 and wid >= (3 if is_big_chunk_mode else 6):
                 await asyncio.sleep(0.3)
                 if queue.empty():
                     break
@@ -500,16 +523,18 @@ async def download_hls_to_mp4(
                 break
 
             try:
-                buf = await fetcher.fetch(seg["url"], as_text=False, retries=8)
+                buf = await fetcher.fetch(seg["url"], as_text=False, retries=6, timeout_sec=seg_timeout_sec)
                 if seg["key"] and seg["key"]["uri"]:
                     kb = await get_aes_key(seg["key"]["uri"])
                     buf = decrypt_aes128(buf, kb, seg["key"]["iv_hex"], seg["seq"])
                 state["consec_fail"] = 0
                 state["bytes"] += len(buf)
+                if not state["first_magic"] and len(buf) >= 12:
+                    state["first_magic"] = buf[:12]
                 with open(os.path.join(seg_dir, f"{seg['idx']:06d}.bin"), "wb") as f:
                     f.write(buf)
                 state["done"] += 1
-                if state["done"] % 200 == 0 or (state["done"] + state["skipped"]) == total:
+                if state["done"] % log_step == 0 or (state["done"] + state["skipped"]) == total:
                     log(f"  [DL] {state['done']}/{total} ({fmt_bytes(state['bytes'])}, route={fetcher.preferred_route})")
             except Exception as err:
                 state["consec_fail"] += 1
@@ -520,31 +545,50 @@ async def download_hls_to_mp4(
             finally:
                 queue.task_done()
 
-    await asyncio.gather(*(worker(i) for i in range(min(HLS_BASE_WORKERS, total))))
-
-    merged_path = os.path.join(work_dir, "merged.mp4" if init_bytes else "merged.ts")
-    with open(merged_path, "wb") as out_f:
-        if init_bytes:
-            out_f.write(init_bytes)
-        for i in range(total):
-            p = os.path.join(seg_dir, f"{i:06d}.bin")
-            if os.path.exists(p):
-                with open(p, "rb") as in_f:
-                    shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
-                os.remove(p)
+    await asyncio.gather(*(worker(i) for i in range(active_workers)))
 
     mp4_path = os.path.join(work_dir, "final.mp4")
+    is_standalone_mp4_segs = (not init_bytes) and (b"ftyp" in state["first_magic"][4:12])
     log("[Step 3/4] Remuxing seekable MP4 (ffmpeg -c copy -movflags +faststart)...")
-    cmd = (
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
-        if init_bytes
-        else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
-    )
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
-        subprocess.run(cmd2, check=True)
-    os.remove(merged_path)
+
+    if is_standalone_mp4_segs:
+        # Standalone MP4 chunks (ftyp per segment) -> ffmpeg concat demuxer (clean zero-reencode join!)
+        concat_list = os.path.join(work_dir, "concat.txt")
+        seg_files = []
+        with open(concat_list, "w", encoding="utf-8") as cf:
+            for i in range(total):
+                p = os.path.join(seg_dir, f"{i:06d}.bin")
+                if os.path.exists(p):
+                    seg_files.append(p)
+                    cf.write(f"file '{p}'\n")
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_list, "-c", "copy", "-movflags", "+faststart", mp4_path]
+        subprocess.run(cmd, check=True)
+        for p in seg_files:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    else:
+        merged_path = os.path.join(work_dir, "merged.mp4" if init_bytes else "merged.ts")
+        with open(merged_path, "wb") as out_f:
+            if init_bytes:
+                out_f.write(init_bytes)
+            for i in range(total):
+                p = os.path.join(seg_dir, f"{i:06d}.bin")
+                if os.path.exists(p):
+                    with open(p, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+                    os.remove(p)
+        cmd = (
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+            if init_bytes
+            else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
+        )
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-c", "copy", "-movflags", "+faststart", mp4_path]
+            subprocess.run(cmd2, check=True)
+        os.remove(merged_path)
     return mp4_path, chosen_label
 
 
@@ -1108,20 +1152,20 @@ async def run_upload_job(
                 log(f"[Warn] Lock check skipped ({e}); continuing safely...")
 
         # --- DOWNLOAD & BUILD SEEKABLE MP4 ---
-        # Auto-reroute raw upstream /api/fetch URLs through MSM_ORIGIN/g/relay-fetch & ensure required IDs exist!
+        # Auto-reroute raw upstream /api/fetch URLs through MSM_ORIGIN/g/relay-fetch (NEVER inject bogus subjectId=ABC or empty topicId!)
         msm_origin_env = (cfg.get("msm_origin") or "").strip().rstrip("/")
         if ("/api/fetch" in source_url.lower() or "/g/relay-fetch" in source_url.lower()) and msm_origin_env and msm_relay_key:
             p_raw = urlparse(source_url)
-            rq = parse_qs(p_raw.query, keep_blank_values=True)
+            rq = parse_qs(p_raw.query, keep_blank_values=False)
             if ext_batch_id and not rq.get("batchId"):
                 rq["batchId"] = [ext_batch_id]
             if ext_video_id and not rq.get("videoId"):
                 rq["videoId"] = [ext_video_id]
-            if not rq.get("subjectId"):
-                rq["subjectId"] = ["ABC"]
-            if "topicId" not in rq:
-                rq["topicId"] = [""]
-            clean_qs = urlencode([(k, vals[0]) for k, vals in rq.items()])
+            # Strip bogus ABC placeholder if present so StudyParcham /api/fetch doesn't throw HTTP 400!
+            if rq.get("subjectId") == ["ABC"]:
+                rq.pop("subjectId", None)
+            clean_pairs = [(k, vals[0]) for k, vals in rq.items() if vals and str(vals[0]).strip()]
+            clean_qs = urlencode(clean_pairs)
             source_url = f"{msm_origin_env}/g/relay-fetch?{clean_qs}"
             log("[Relay Bridge] Routed playlist fetch through MSM Study /g/relay-fetch ✓")
 
