@@ -88,6 +88,7 @@ jobs:
           SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
           MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
           MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
+          PROXY_BASE: ${{ secrets.PROXY_BASE }}
           AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
           UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
           TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}

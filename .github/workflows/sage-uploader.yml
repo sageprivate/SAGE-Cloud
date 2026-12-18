@@ -126,7 +126,7 @@ jobs:
           EXT_VIDEO_ID: ${{ github.event.inputs.video_id }}
           EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
           EXTRA_IDS: ${{ github.event.inputs.extra_ids }}
-          PROXY_BASE: ${{ github.event.inputs.proxy_base }}
+          PROXY_BASE: ${{ github.event.inputs.proxy_base || secrets.PROXY_BASE }}
           CLEAR_KEYS: ${{ github.event.inputs.clear_keys }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
           FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
