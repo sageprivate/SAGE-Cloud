@@ -63,14 +63,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/sage-venv
-          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v4
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v5
 
       - name: Install MTProto Dependencies (Cached)
         run: |
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
             python -m venv /tmp/sage-venv
             /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q \
-              telethon cryptg aiohttp cryptography
+              telethon cryptg aiohttp cryptography curl_cffi
           else
             echo "MTProto Turbo venv restored from cache (~2s)!"
           fi
