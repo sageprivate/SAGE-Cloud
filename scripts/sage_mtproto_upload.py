@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — World-Best Turbo Upload Engine v4.1 (Mumbai Relay Ready)
+S.A.G.E Cloud — World-Best Turbo Upload Engine v4.2 (Guaranteed Full Backup)
 - 100% Cloud Execution on GitHub Actions (0 MB mobile data used)
 - PART A (19 MB Cloudflare Stream Chunks): Direct Telegram Bot API HTTPS upload (~15-30 MB/s!)
     * ZERO TG_STRING_SESSION needed for chunks_only mode (immune to AuthKeyDuplicatedError!)
@@ -1768,6 +1768,7 @@ async def run_upload_job(
     clear_keys_raw = cfg.get("clear_keys") or ""
     start_hint = (cfg.get("start_ts") or "").strip()
     msm_callback = (cfg.get("msm_callback_url") or "").strip()
+    existing_stream_url = (cfg.get("existing_stream_url") or "").strip()
     force_reupload = str(cfg.get("force_reupload") or "").strip().lower() in ("1", "true", "yes")
     ext_key = build_ext_key(ext_batch_id, ext_video_id)
     if force_reupload:
@@ -1792,12 +1793,23 @@ async def run_upload_job(
                 ) as lr:
                     ld = await lr.json(content_type=None)
                     if ld.get("alreadyUploaded") and ld.get("urls", {}).get("stream"):
-                        s_url = ld["urls"]["stream"]
-                        d_url = ld["urls"].get("download") or f"{s_url}?dl=1"
-                        f_sz = int((ld.get("video") or {}).get("file_size") or 0)
-                        log(f"[Dedup-ZeroReupload] '{title}' already in S.A.G.E Cloud! Reusing existing vault entry ✓")
-                        synced = await sync_msm_d1(http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids, title, s_url, d_url, f_sz, quality)
-                        return {"status": "reused", "stream_url": s_url, "download_url": d_url, "msm_synced": synced}
+                        v_rec = ld.get("video") or {}
+                        has_full_tg = bool(v_rec.get("full_msg_id"))
+                        if mode == "chunks_only" or has_full_tg:
+                            s_url = ld["urls"]["stream"]
+                            d_url = ld["urls"].get("download") or f"{s_url}?dl=1"
+                            f_sz = int(v_rec.get("file_size") or 0)
+                            log(f"[Dedup-ZeroReupload] '{title}' already complete in S.A.G.E Cloud (TG #{v_rec.get('full_msg_id')})! Reusing ✓")
+                            synced = await sync_msm_d1(
+                                http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                                title, s_url, d_url, f_sz, quality,
+                                full_msg_id=v_rec.get("full_msg_id"),
+                                full_channel_id=str(v_rec.get("full_channel_id") or full_channel or "")
+                            )
+                            return {"status": "reused", "stream_url": s_url, "download_url": d_url, "full_msg_id": v_rec.get("full_msg_id"), "msm_synced": synced}
+                        log(f"[Full-TG Repair] '{title}' has web chunks but MISSING Full 2-Hr TG Video — proceeding to upload Full TG Video ✓")
+                        existing_stream_url = existing_stream_url or ld["urls"]["stream"]
+                        mode = "full_only"
                     if ld.get("inProgress"):
                         log(f"[Lock-Skip] '{title}' is already uploading in another worker. Skipping duplicate!")
                         return {"status": "skipped_in_progress"}
@@ -1905,7 +1917,9 @@ async def run_upload_job(
         msm_synced = False
 
         async def _register_sage_d1(f_msg_id):
-            if not (sage_url and sage_key) or existing_stream:
+            if not (sage_url and sage_key):
+                return
+            if existing_stream and not f_msg_id:
                 return
             payload = {
                 "id": sage_id,
@@ -1955,8 +1969,20 @@ async def run_upload_job(
                 title, stream_url, download_url, file_size, chosen_q
             )
 
-        # --- PART B: FULL 2-HOUR SEEKABLE VIDEO VIA INITIALIZED PARALLEL MTPROTO ---
-        if mode in ("dual", "full_only") and not existing_stream:
+        # --- PART B: FULL 2-HOUR SEEKABLE VIDEO VIA INITIALIZED PARALLEL MTPROTO (GUARANTEED RETRY!) ---
+        need_part_b = mode in ("dual", "full_only") and (not existing_stream or not existing_stream.get("full_msg_id"))
+        if existing_stream and not stream_url and sage_url:
+            sage_id = existing_stream["id"]
+            stream_url = f"{sage_url}/v/{sage_id}.mp4"
+            download_url = f"{stream_url}?dl=1"
+        if not stream_url and existing_stream_url:
+            stream_url = existing_stream_url
+            download_url = f"{stream_url}?dl=1"
+            m_sid = re.search(r"/v/(sg_[a-f0-9]+)", existing_stream_url, re.I)
+            if m_sid:
+                sage_id = m_sid.group(1)
+
+        if need_part_b:
             try:
                 if not full_channel:
                     raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
@@ -1964,47 +1990,60 @@ async def run_upload_job(
                     full_video_warning = f"Skipped Full TG Video: {fmt_bytes(file_size)} > 2 GB Telegram limit"
                     log(f"[Full Video] {full_video_warning}")
                 else:
-                    own_client = shared_client is None
-                    client = shared_client
-                    pool = shared_pool
-                    if own_client:
-                        if not (api_id and api_hash and string_session):
-                            raise RuntimeError("API_ID, API_HASH aur TG_STRING_SESSION required hain Full TG Video mode ke liye.")
-                        log("[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video...")
-                        client = await connect_mtproto_client(api_id, api_hash, string_session)
-                        pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
-                        await pool.start()
-                    try:
-                        full_entity = await client.get_input_entity(int(full_channel))
-                        log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via Initialized MTProto ({len(pool.senders) or 1} sockets)...")
-                        inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
-                        cap_lines = [
-                            f"🎬 **{title}**",
-                            f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
-                        ]
-                        if stream_url:
-                            cap_lines.append(f"⚡ Stream: {stream_url}")
-                        sent_full = await send_file_safe(
-                            client,
-                            full_entity,
-                            inp_full,
-                            thumb=thumb_path,
-                            caption="\n".join(cap_lines),
-                            attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
-                            supports_streaming=True,
-                        )
-                        full_msg_id = sent_full.id
-                        log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
-                    finally:
-                        if own_client and pool is not None:
-                            await pool.close()
-                        if own_client and client is not None:
-                            await client.disconnect()
+                    last_mt_err = None
+                    for mt_try in range(2):
+                        use_shared = (shared_client is not None and mt_try == 0)
+                        client = shared_client if use_shared else None
+                        pool = shared_pool if use_shared else None
+                        try:
+                            if not use_shared:
+                                if not (api_id and api_hash and string_session):
+                                    raise RuntimeError("API_ID, API_HASH aur TG_STRING_SESSION required hain Full TG Video mode ke liye.")
+                                log(f"[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video (attempt {mt_try + 1}/2)...")
+                                client = await connect_mtproto_client(api_id, api_hash, string_session)
+                                pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+                                await pool.start()
+                            full_entity = await client.get_input_entity(int(full_channel))
+                            log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via Initialized MTProto ({len(pool.senders) or 1} sockets)...")
+                            inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
+                            cap_lines = [
+                                f"🎬 **{title}**",
+                                f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
+                            ]
+                            if stream_url:
+                                cap_lines.append(f"⚡ Stream: {stream_url}")
+                            sent_full = await send_file_safe(
+                                client,
+                                full_entity,
+                                inp_full,
+                                thumb=thumb_path,
+                                caption="\n".join(cap_lines),
+                                attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
+                                supports_streaming=True,
+                            )
+                            full_msg_id = sent_full.id
+                            log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
+                            last_mt_err = None
+                            break
+                        except Exception as mt_e:
+                            last_mt_err = mt_e
+                            if "AuthKeyDuplicatedError" in str(mt_e) or mt_try == 1:
+                                raise
+                            log(f"  [Full Video] Transient MTProto drop ({mt_e}) — reconnecting fresh client in 4s...")
+                            await asyncio.sleep(4)
+                        finally:
+                            if not use_shared and pool is not None:
+                                await pool.close()
+                            if not use_shared and client is not None:
+                                await client.disconnect()
 
-                    # Update D1 row with full_msg_id (or create row if mode == full_only) & update MSM D1 with TG Bot metadata!
+                    if last_mt_err is not None:
+                        raise last_mt_err
+
+                    # Update D1 row with full_msg_id (safe upsert preserves chunks!) & update MSM D1 with TG Bot metadata!
                     await _register_sage_d1(full_msg_id)
                     if stream_url and full_msg_id:
-                        await sync_msm_d1(
+                        msm_synced = await sync_msm_d1(
                             http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
                             title, stream_url, download_url, file_size, chosen_q,
                             full_msg_id=full_msg_id, full_channel_id=full_channel

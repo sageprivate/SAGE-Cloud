@@ -91,7 +91,7 @@ async def main():
     msm_origin = os.environ.get("MSM_ORIGIN", "").strip().rstrip("/")
     msm_relay_key = os.environ.get("MSM_RELAY_KEY", "").strip()
     batch_ids = parse_batch_ids(os.environ.get("AUTO_BATCH_IDS", ""))
-    max_per_run = max(1, min(4, int(os.environ.get("MAX_PER_RUN", "2") or "2")))
+    max_per_run = max(1, min(6, int(os.environ.get("MAX_PER_RUN", "4") or "4")))
     mode = (os.environ.get("UPLOAD_MODE", "dual") or "dual").strip().lower()
     quality = (os.environ.get("TARGET_QUALITY", "480p") or "480p").strip()
 
@@ -164,16 +164,26 @@ async def main():
         client = None
         pool = None
         if mode in ("dual", "full_only"):
-            try:
-                if not (api_id and api_hash and string_session):
-                    raise RuntimeError("TG_STRING_SESSION not set")
-                client = await connect_mtproto_client(api_id, api_hash, string_session)
-                pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
-                await pool.start()
-            except Exception as mt_err:
+            mt_last_err = None
+            for mt_att in range(2):
+                try:
+                    if not (api_id and api_hash and string_session):
+                        raise RuntimeError("TG_STRING_SESSION not set")
+                    client = await connect_mtproto_client(api_id, api_hash, string_session)
+                    pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+                    await pool.start()
+                    mt_last_err = None
+                    break
+                except Exception as mt_err:
+                    mt_last_err = mt_err
+                    if "AuthKeyDuplicatedError" in str(mt_err) or mt_att == 1:
+                        break
+                    log(f"[Warn] MTProto init attempt 1 failed ({mt_err}) — retrying in 5s...")
+                    await asyncio.sleep(5)
+            if mt_last_err is not None:
                 if mode == "full_only":
-                    raise
-                log(f"[Warn] MTProto unavailable ({mt_err}) — continuing in resilient chunks_only mode so Web Stream + MSM D1 backups still succeed!")
+                    raise mt_last_err
+                log(f"[Warn] MTProto unavailable ({mt_last_err}) — continuing in chunks_only (next cron run will auto-repair missing Full TG Video!)")
                 effective_mode = "chunks_only"
                 client = None
                 pool = None
@@ -194,7 +204,14 @@ async def main():
                     results.append({"title": title, "status": "no_url"})
                     continue
 
-                log(f"\n================ [{i + 1}/{len(batch_slice)}] {title} ================")
+                item_mode = str(item.get("modeOverride") or "").strip().lower() or effective_mode
+                existing_s_url = str(item.get("existingStreamUrl") or "").strip()
+                if item_mode == "full_only" and client is None:
+                    log(f"[Skip-Wait] '{title}' needs Full 2-Hr TG Video repair, waiting for MTProto session.")
+                    results.append({"title": title, "status": "waiting_mtproto"})
+                    continue
+
+                log(f"\n================ [{i + 1}/{len(batch_slice)}] {title} ({item_mode}) ================")
                 try:
                     res = await run_upload_job(
                         {
@@ -210,7 +227,7 @@ async def main():
                             "msm_relay_key": msm_relay_key,
                             "source_url": src_url,
                             "title": title,
-                            "mode": effective_mode,
+                            "mode": item_mode,
                             "quality": quality,
                             "batch_id": b_id,
                             "video_id": v_id,
@@ -218,6 +235,8 @@ async def main():
                             "proxy_base": item.get("proxyBase") or proxy_base,
                             "clear_keys": clear_keys,
                             "start_ts": start_ts,
+                            "existing_stream_url": existing_s_url,
+                            "force_reupload": "true" if item_mode == "full_only" else "false",
                             "msm_callback_url": f"{msm_origin}/g/marya-save",
                         },
                         http=http,
