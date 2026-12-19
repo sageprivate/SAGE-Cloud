@@ -290,9 +290,26 @@ export async function onRequest(context) {
 
     const stmts = [
       env.DB.prepare(
-        `INSERT OR REPLACE INTO videos
+        `INSERT INTO videos
          (id, title, file_size, duration, width, height, sha256, mode, total_chunks, full_msg_id, full_channel_id, source_tag, ext_key, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           file_size = CASE WHEN excluded.file_size > 0 THEN excluded.file_size ELSE videos.file_size END,
+           duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE videos.duration END,
+           width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE videos.width END,
+           height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE videos.height END,
+           sha256 = COALESCE(excluded.sha256, videos.sha256),
+           total_chunks = CASE WHEN excluded.total_chunks > 0 THEN excluded.total_chunks ELSE videos.total_chunks END,
+           full_msg_id = COALESCE(excluded.full_msg_id, videos.full_msg_id),
+           full_channel_id = COALESCE(excluded.full_channel_id, videos.full_channel_id),
+           mode = CASE
+             WHEN COALESCE(excluded.full_msg_id, videos.full_msg_id) IS NOT NULL
+                  AND (CASE WHEN excluded.total_chunks > 0 THEN excluded.total_chunks ELSE videos.total_chunks END) > 0
+             THEN 'dual'
+             ELSE excluded.mode
+           END,
+           ext_key = COALESCE(excluded.ext_key, videos.ext_key)`
       ).bind(
         vidId,
         String(body.title),
