@@ -273,6 +273,7 @@ class AdaptiveFetcher:
             else:
                 # Non-CF CDNs (e.g. /api/fetch disguised chunks) often reject fake cross-site Sec-Fetch headers -> try bare first!
                 all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
+                all_r.append({"name": "chrome-tls-sp", "kind": "curl", "referer": "https://pw.studyparcham.in/", "origin": "https://pw.studyparcham.in", "proxy": "", "sec_fetch": True})
                 all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
                 all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
         else:
@@ -592,7 +593,7 @@ async def download_hls_to_mp4(
 
     def _build_fresh_relay_url() -> str:
         if "/g/relay-fetch" in url.lower():
-            base_u = re.sub(r"([?&])(?:nocache|refresh)=[^&]*", r"", url, flags=re.I)
+            base_u = re.sub(r"([?&])(?:nocache|refresh)=[^&]*", r"\1", url, flags=re.I)
             base_u = re.sub(r"&&+", "&", base_u).replace("?&", "?").rstrip("?&")
             sep = "&" if "?" in base_u else "?"
             return f"{base_u}{sep}nocache=1"
@@ -790,15 +791,25 @@ async def download_hls_to_mp4(
                 seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
                 if state["refresh_count"] > 0 and fetcher.sig:
                     seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
+                # Fast-fail if refresh was already attempted & failed with 0 segments downloaded (zero 5-min hang!)
+                if state.get("refresh_failed") and state["done"] == 0:
+                    raise RuntimeError("Playlist tokens expired & upstream /api/fetch refresh returned 403/unavailable")
                 try:
-                    buf = await fetcher.fetch(seg_u, as_text=False, retries=4 if state["refresh_count"] == 0 else 6, timeout_sec=seg_timeout_sec)
+                    init_retries = 2 if (is_big_chunk_mode and state["done"] == 0) else (3 if state["refresh_count"] == 0 else 4)
+                    buf = await fetcher.fetch(seg_u, as_text=False, retries=init_retries, timeout_sec=seg_timeout_sec)
                 except Exception as first_seg_err:
                     err_low = str(first_seg_err).lower()
-                    if ("403" in err_low or "401" in err_low or "expired" in err_low) and await try_refresh_stale_playlist(first_seg_err):
-                        seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
-                        if fetcher.sig:
-                            seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
-                        buf = await fetcher.fetch(seg_u, as_text=False, retries=5, timeout_sec=seg_timeout_sec)
+                    if ("403" in err_low or "401" in err_low or "expired" in err_low):
+                        healed = await try_refresh_stale_playlist(first_seg_err)
+                        if healed:
+                            seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
+                            if fetcher.sig:
+                                seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
+                            buf = await fetcher.fetch(seg_u, as_text=False, retries=4, timeout_sec=seg_timeout_sec)
+                        else:
+                            if state["done"] == 0:
+                                state["refresh_failed"] = True
+                            raise
                     else:
                         raise
                 if seg["key"] and seg["key"]["uri"]:
@@ -829,7 +840,7 @@ async def download_hls_to_mp4(
                 state["consec_fail"] += 1
                 state["skipped"] += 1
                 log(f"  [Warn] Segment #{seg['idx']} failed: {err}")
-                if state["consec_fail"] >= 8 or state["skipped"] > max_skips:
+                if (state["done"] == 0 and state["consec_fail"] >= 4) or state["consec_fail"] >= 8 or state["skipped"] > max_skips:
                     raise RuntimeError(f"HLS aborted at #{seg['idx']} ({state['done']}/{total} ok, {state['skipped']} failed): {err}")
             finally:
                 queue.task_done()
@@ -1270,7 +1281,7 @@ async def download_dash_to_mp4(
                         state["consec_fail"] += 1
                         state["skipped"] += 1
                         log(f"  [Warn] DASH-{tag} #{idx} failed: {err}")
-                        if state["consec_fail"] >= 8 or state["skipped"] > max_skips:
+                        if (state["done"] == 0 and state["consec_fail"] >= 4) or state["consec_fail"] >= 8 or state["skipped"] > max_skips:
                             raise RuntimeError(f"DASH-{tag} aborted at #{idx} ({state['done']}/{total} ok): {err}")
                     finally:
                         q.task_done()
@@ -1985,9 +1996,8 @@ async def run_upload_job(
                 rq["batchId"] = [ext_batch_id]
             if ext_video_id and not rq.get("videoId"):
                 rq["videoId"] = [ext_video_id]
-            # Strip bogus ABC placeholder if present so StudyParcham /api/fetch doesn't throw HTTP 400!
-            if rq.get("subjectId") == ["ABC"]:
-                rq.pop("subjectId", None)
+            if not rq.get("subjectId"):
+                rq["subjectId"] = ["ABC"]
             clean_pairs = [(k, vals[0]) for k, vals in rq.items() if vals and str(vals[0]).strip()]
             clean_qs = urlencode(clean_pairs)
             source_url = f"{msm_origin_env}/g/relay-fetch?{clean_qs}"
