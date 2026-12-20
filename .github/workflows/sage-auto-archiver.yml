@@ -26,9 +26,9 @@ on:
         default: "480p"
         type: string
       max_per_run:
-        description: "Max ended lectures per run (default: 4, up to 6)"
+        description: "Max ended lectures per run (default: 8, up to 12, fair Round-Robin across all batches)"
         required: false
-        default: "4"
+        default: "8"
         type: string
 
 # CRITICAL: Shared global lock with sage-uploader.yml so cron & manual runs NEVER
@@ -37,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sage-tg-session-global
+  group: sage-auto-archiver-cron
   cancel-in-progress: false
 
 jobs:
@@ -92,5 +92,5 @@ jobs:
           AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
           UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
           TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
-          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '4' }}
+          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '8' }}
         run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py

@@ -67,7 +67,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sage-tg-session-global
+  group: sage-manual-uploader-${{ github.event.inputs.video_id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
