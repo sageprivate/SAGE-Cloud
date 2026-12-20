@@ -193,6 +193,26 @@ def unwrap_proxy_url(raw_url: str) -> str:
     return raw_url
 
 
+def decode_fetch_seg_url(raw_url: str) -> tuple[str, str]:
+    """Extract (seg_b64, decoded_https_url) from /g/relay-fetch?seg=... or /api/fetch?seg=..."""
+    try:
+        p = urlparse(raw_url)
+        qs = parse_qs(p.query, keep_blank_values=False)
+        seg_vals = qs.get("seg")
+        if not seg_vals:
+            return "", ""
+        seg_b64 = str(seg_vals[0] or "").strip()
+        if len(seg_b64) < 16:
+            return "", ""
+        pad = "=" * ((4 - len(seg_b64) % 4) % 4)
+        decoded = base64.urlsafe_b64decode(seg_b64 + pad).decode("utf-8", errors="strict").strip()
+        if decoded.startswith("https://"):
+            return seg_b64, decoded
+    except Exception:
+        pass
+    return "", ""
+
+
 def resolve_rel_url(base_url: str, rel: str) -> str:
     clean = unwrap_proxy_url(rel.strip())
     if re.search(r"get-hls-key", clean, re.I):
@@ -407,8 +427,10 @@ class AdaptiveFetcher:
         parsed_t = urlparse(signed)
         target_host = parsed_t.netloc.lower()
         target_path_low = parsed_t.path.lower()
-        is_msm_relay_path = "/g/relay-fetch" in target_path_low
-        is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host)))
+        seg_b64, decoded_seg_url = decode_fetch_seg_url(signed) if not as_text else ("", "")
+        is_seg_chunk = bool(seg_b64 and decoded_seg_url)
+        is_msm_relay_path = ("/g/relay-fetch" in target_path_low) and not is_seg_chunk
+        is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host and not is_seg_chunk)))
         is_cf_target = "cloudfront.net" in target_host
 
         for attempt in range(retries):
@@ -423,14 +445,38 @@ class AdaptiveFetcher:
 
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "referer": "", "origin": "", "proxy": ""}]
+            elif is_seg_chunk:
+                seg_routes = []
+                # 1. Direct decoded f-cdn URL via Chrome TLS (zero Cloudflare Worker bandwidth, bypasses pw.studyparcham.in!)
+                if HAS_CURL_CFFI:
+                    seg_routes.append({"name": "seg-direct-bare", "kind": "curl", "url_override": decoded_seg_url, "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
+                    seg_routes.append({"name": "seg-direct-pw", "kind": "curl", "url_override": decoded_seg_url, "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
+                else:
+                    seg_routes.append({"name": "seg-direct-aio", "kind": "aio", "url_override": decoded_seg_url, "referer": "", "origin": "", "proxy": ""})
+                # 2. User's own studyx1.pages.dev /g/relay-fetch?seg=<b64> (replaces pw.studyparcham.in completely!)
+                if self.msm_origin and self.relay_key:
+                    own_seg_url = f"{self.msm_origin}/g/relay-fetch?seg={seg_b64}"
+                    seg_routes.append({"name": "studyx1-seg-relay", "kind": "aio", "url_override": own_seg_url, "send_relay_key": True, "referer": "", "origin": "", "proxy": ""})
+                # 3. Mumbai Relay proxy on decoded f-cdn URL
+                if self.proxy_base:
+                    seg_routes.append({"name": "seg-mumbai-relay", "kind": "aio", "url_override": decoded_seg_url, "referer": "", "origin": "", "proxy": self.proxy_base})
+                if self.preferred_route:
+                    pref = [x for x in seg_routes if x["name"] == self.preferred_route]
+                    rest = [x for x in seg_routes if x["name"] != self.preferred_route]
+                    route_list = pref + rest if pref else seg_routes
+                else:
+                    route_list = seg_routes
             else:
                 route_list = self._routes_for_target(target_host, is_cf_target)
 
             route_diag = []
             for r in route_list:
                 try:
+                    eff_url = r.get("url_override") or signed
+                    eff_msm_flag = is_msm_relay_path or bool(r.get("send_relay_key"))
+                    eff_relay_flag = is_relay_target or bool(r.get("send_relay_key"))
                     status, body = await self._exec_one(
-                        r, signed, ua, attempt, as_text, timeout_sec, is_relay_target, is_msm_relay_path
+                        r, eff_url, ua, attempt, as_text, timeout_sec, eff_relay_flag, eff_msm_flag
                     )
                     if status in (200, 206):
                         if not is_relay_target and self.preferred_route != r["name"]:
