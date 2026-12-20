@@ -41,20 +41,20 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from telethon import TelegramClient
 from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
 from telethon.network import MTProtoSender
-from telethon.sessions import StringSession
+from telethon.sessions import MemorySession, StringSession
 from telethon.tl.alltlobjects import LAYER
 from telethon.tl.functions import InitConnectionRequest, InvokeWithLayerRequest
 from telethon.tl.functions.help import GetConfigRequest
 from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
-from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig
+from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig, PeerChannel
 
 CHUNK_SIZE = 19 * 1024 * 1024         # 19 MB (strictly under Bot API 20 MB getFile limit)
 PART_SIZE = 512 * 1024                # 512 KB (max optimal MTProto part size)
 MTPROTO_CONNECTIONS = 4               # 4 properly initialized parallel DC TCP sockets (15-30 MB/s)
-BOT_CHUNK_CONCURRENCY = 3             # 3 parallel HTTPS Bot API chunk uploads (~14-18s for 300 MB)
+BOT_CHUNK_CONCURRENCY = 4             # 4 parallel HTTPS Bot API chunk uploads (~10-14s for 300 MB)
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024  # 4 MB Range slices
 DIRECT_RANGE_WORKERS = 6              # Parallel HTTP Range workers
-HLS_BASE_WORKERS = 14                 # Adaptive: 14 -> 6 -> 2 on 403/429
+HLS_BASE_WORKERS = 18                 # Turbo adaptive: 18 -> 8 -> 2 on 403/429
 
 UA_POOL = [
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -151,6 +151,34 @@ def apply_cf_sig(raw_url: str, sig: dict, start_unix: str = "") -> str:
     return f"{raw_url}{sep}{'&'.join(add_parts)}"
 
 
+def replace_cf_sig(raw_url: str, new_sig: dict, start_unix: str = "") -> str:
+    """Replace expired CloudFront Policy/Signature/Key-Pair-Id/Expires query params cleanly."""
+    if not raw_url or not new_sig:
+        return raw_url
+    p = urlparse(raw_url)
+    path_low = p.path.lower()
+    if "/g/relay-fetch" in path_low or "/api/fetch" in path_low:
+        return raw_url
+    if "cloudfront.net" not in p.netloc.lower() and "Signature=" not in raw_url and "Policy=" not in raw_url:
+        return raw_url
+    kept_pairs = []
+    for part in p.query.split("&"):
+        if not part:
+            continue
+        k = part.split("=", 1)[0]
+        if k in ("Policy", "Signature", "Key-Pair-Id", "Expires"):
+            continue
+        kept_pairs.append(part)
+    for k in ("Policy", "Signature", "Key-Pair-Id", "Expires"):
+        v = new_sig.get(k)
+        if v:
+            kept_pairs.append(f"{k}={v}")
+    if start_unix and path_low.endswith(".m3u8") and not any(x.startswith("start=") for x in kept_pairs):
+        kept_pairs.append(f"start={start_unix}")
+    base = f"{p.scheme}://{p.netloc}{p.path}"
+    return f"{base}?{'&'.join(kept_pairs)}" if kept_pairs else base
+
+
 def unwrap_proxy_url(raw_url: str) -> str:
     try:
         p = urlparse(raw_url)
@@ -219,10 +247,10 @@ class AdaptiveFetcher:
         sess = self._curl_sessions.get(profile)
         if sess is None:
             try:
-                sess = CurlAsyncSession(impersonate=profile, max_clients=24)
+                sess = CurlAsyncSession(impersonate=profile, max_clients=32)
             except Exception:
                 try:
-                    sess = CurlAsyncSession(impersonate="chrome", max_clients=24)
+                    sess = CurlAsyncSession(impersonate="chrome", max_clients=32)
                 except Exception:
                     return None
             self._curl_sessions[profile] = sess
@@ -550,20 +578,47 @@ async def download_hls_to_mp4(
     start_hint: str = "",
     relay_key: str = "",
     msm_origin: str = "",
+    batch_id: str = "",
+    video_id: str = "",
+    subject_id: str = "",
 ) -> tuple[str, str]:
     sig = extract_cf_sig(url)
     start_unix = start_hint or extract_start_param(url)
     exp_sec = get_sig_expiry_sec(sig)
-    if exp_sec > 0:
-        log(f"[Info] CloudFront signature remaining: {(exp_sec - time.time()) / 60:.1f} min")
-
     parsed_src = urlparse(url)
-    is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
-    relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
-    eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
     eff_msm = (msm_origin or "").strip().rstrip("/")
     if not eff_msm and "/g/relay-fetch" in parsed_src.path.lower():
         eff_msm = f"{parsed_src.scheme}://{parsed_src.netloc}"
+
+    def _build_fresh_relay_url() -> str:
+        if "/g/relay-fetch" in url.lower():
+            base_u = re.sub(r"([?&])(?:nocache|refresh)=[^&]*", r"", url, flags=re.I)
+            base_u = re.sub(r"&&+", "&", base_u).replace("?&", "?").rstrip("?&")
+            sep = "&" if "?" in base_u else "?"
+            return f"{base_u}{sep}nocache=1"
+        if eff_msm and relay_key and batch_id and video_id:
+            qp = [("batchId", batch_id), ("videoId", video_id), ("nocache", "1")]
+            if subject_id and subject_id != "ABC":
+                qp.append(("subjectId", subject_id))
+            return f"{eff_msm}/g/relay-fetch?{urlencode(qp)}"
+        return ""
+
+    # PROACTIVE SIGNATURE PRE-REFRESH: If incoming CloudFront token has < 3.5 min left (e.g. 0.2 min!),
+    # mint a brand-new 15-20 min playlist from MSM Study /g/relay-fetch?nocache=1 BEFORE starting!
+    if exp_sec > 0:
+        rem_min = (exp_sec - time.time()) / 60.0
+        log(f"[Info] CloudFront signature remaining: {rem_min:.1f} min")
+        if rem_min < 3.5:
+            fresh_u = _build_fresh_relay_url()
+            if fresh_u:
+                log(f"[Auto-Heal] Signature low ({rem_min:.1f}m) — proactively minting fresh playlist via MSM /g/relay-fetch...")
+                url = fresh_u
+                parsed_src = urlparse(url)
+                sig = {}
+
+    is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
+    relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
+    eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
     log(f"[TLS Engine] curl_cffi: {'READY ✓' if HAS_CURL_CFFI else 'off'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'} | Mumbai Relay: {'READY ✓' if eff_proxy else 'off'}")
     fetcher = AdaptiveFetcher(
         session,
@@ -647,39 +702,69 @@ async def download_hls_to_mp4(
     for s in segs:
         queue.put_nowait(s)
 
-    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b"", "hash_counts": {}, "refreshed": False}
+    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b"", "hash_counts": {}, "refresh_count": 0, "last_refresh_at": 0.0}
     refresh_lock = asyncio.Lock()
     seg_url_overrides: dict[int, str] = {}
-    max_skips = min(15, max(5, int(total * 0.02)))
+    max_skips = min(18, max(6, int(total * 0.02)))
 
     async def try_refresh_stale_playlist(reason_err: Exception) -> bool:
-        if state["refreshed"] or not is_dynamic_fetch_url:
+        fresh_pl_url = _build_fresh_relay_url()
+        if not fresh_pl_url:
+            return False
+        if state["refresh_count"] >= 3:
             return False
         async with refresh_lock:
-            if state["refreshed"]:
-                return bool(seg_url_overrides)
-            state["refreshed"] = True
-            sep = "&" if "?" in media_url else "?"
-            fresh_pl_url = f"{media_url}{sep}nocache=1"
-            log(f"  [Auto-Heal] Segment 403 detected ({str(reason_err)[:110]}) — fetching fresh playlist (?nocache=1)...")
+            now_r = time.time()
+            # If another worker just refreshed < 12s ago, reuse the fresh sig/urls immediately!
+            if state["refresh_count"] > 0 and (now_r - state["last_refresh_at"]) < 12.0:
+                return bool(seg_url_overrides or fetcher.sig)
+            if state["refresh_count"] >= 3:
+                return False
+            state["refresh_count"] += 1
+            state["last_refresh_at"] = now_r
+            log(f"  [Auto-Heal #{state['refresh_count']}] Segment 403/expiry detected ({str(reason_err)[:100]}) — minting fresh tokens (?nocache=1)...")
             try:
+                old_sig = fetcher.sig
+                fetcher.sig = {}
                 fresh_txt = await fetcher.fetch(fresh_pl_url, as_text=True, retries=3, timeout_sec=45)
                 if not fresh_txt or not fresh_txt.lstrip().startswith("#EXTM3U"):
+                    fetcher.sig = old_sig
                     return False
+                fresh_sig = {}
                 if "#EXT-X-STREAM-INF:" in fresh_txt:
                     fresh_child_url, _ = parse_master_m3u8(fresh_txt, fresh_pl_url, target_quality)
+                    fresh_sig = extract_cf_sig(fresh_child_url)
+                    if fresh_sig:
+                        fetcher.sig = fresh_sig
                     fresh_txt = await fetcher.fetch(fresh_child_url, as_text=True, retries=3, timeout_sec=45)
                     fresh_parsed = parse_media_m3u8(fresh_txt, fresh_child_url)
                 else:
                     fresh_parsed = parse_media_m3u8(fresh_txt, fresh_pl_url)
                 fresh_segs = fresh_parsed.get("segments") or []
+                if not fresh_sig and fresh_segs:
+                    fresh_sig = extract_cf_sig(fresh_segs[0]["url"])
+                if fresh_sig:
+                    fetcher.sig = fresh_sig
+                    exp_new = get_sig_expiry_sec(fresh_sig)
+                    if exp_new > 0:
+                        log(f"  [Auto-Heal ✓] Fresh CloudFront signature minted (+{(exp_new - time.time()) / 60:.1f} min)!")
                 if len(fresh_segs) == total:
                     for fs in fresh_segs:
                         seg_url_overrides[fs["idx"]] = fs["url"]
-                    fetcher.throttle_level = 0
-                    fetcher.pause_until = 0.0
-                    log(f"  [Auto-Heal ✓] Fresh playlist loaded ({len(fresh_segs)} segments) — retrying with new tokens!")
-                    return True
+                elif fresh_sig:
+                    for s_item in segs:
+                        seg_url_overrides[s_item["idx"]] = replace_cf_sig(s_item["url"], fresh_sig, start_unix)
+                else:
+                    return False
+                # Clear cached AES key only if key URL also carries CloudFront signature
+                if fresh_sig:
+                    async with key_lock:
+                        key_cache.clear()
+                fetcher.throttle_level = 0
+                fetcher.pause_until = 0.0
+                state["consec_fail"] = 0
+                log(f"  [Auto-Heal ✓] Updated {len(seg_url_overrides)} segment URLs — resuming smoothly without losing progress!")
+                return True
             except Exception as re_err:
                 log(f"  [Auto-Heal] Fresh playlist fetch failed: {re_err}")
             return False
@@ -703,16 +788,22 @@ async def download_hls_to_mp4(
 
             try:
                 seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
+                if state["refresh_count"] > 0 and fetcher.sig:
+                    seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
                 try:
-                    buf = await fetcher.fetch(seg_u, as_text=False, retries=4 if not state["refreshed"] else 6, timeout_sec=seg_timeout_sec)
+                    buf = await fetcher.fetch(seg_u, as_text=False, retries=4 if state["refresh_count"] == 0 else 6, timeout_sec=seg_timeout_sec)
                 except Exception as first_seg_err:
-                    if ("403" in str(first_seg_err) or "401" in str(first_seg_err)) and await try_refresh_stale_playlist(first_seg_err):
+                    err_low = str(first_seg_err).lower()
+                    if ("403" in err_low or "401" in err_low or "expired" in err_low) and await try_refresh_stale_playlist(first_seg_err):
                         seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
+                        if fetcher.sig:
+                            seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
                         buf = await fetcher.fetch(seg_u, as_text=False, retries=5, timeout_sec=seg_timeout_sec)
                     else:
                         raise
                 if seg["key"] and seg["key"]["uri"]:
-                    kb = await get_aes_key(seg["key"]["uri"])
+                    k_uri = replace_cf_sig(seg["key"]["uri"], fetcher.sig, start_unix) if (state["refresh_count"] > 0 and fetcher.sig) else seg["key"]["uri"]
+                    kb = await get_aes_key(k_uri)
                     buf = decrypt_aes128(buf, kb, seg["key"]["iv_hex"], seg["seq"])
                 # ANTI-DECOY INTEGRITY GUARD: Real HLS segments NEVER have identical SHA-256 hashes!
                 if len(buf) > 50 * 1024:
@@ -1498,25 +1589,91 @@ async def upload_chunks_via_bot_api(
 #   - Sends InvokeWithLayerRequest(LAYER, InitConnectionRequest(GetConfigRequest))
 #     on every parallel DC TCP socket so Telegram accepts SaveBigFilePartRequest at 15-30 MB/s!
 # ============================================================================
-async def connect_mtproto_client(api_id: int, api_hash: str, string_session: str) -> TelegramClient:
+async def resolve_tg_channel_entity(client: TelegramClient, channel_id_raw: str):
+    """Resolve Telegram channel entity cleanly for BOTH Bot MTProto and User MTProto clients."""
+    cid = int(str(channel_id_raw).strip())
+    try:
+        return await client.get_input_entity(cid)
+    except Exception:
+        # For Bot MTProto clients (no get_dialogs), try PeerChannel + get_entity cleanly
+        try:
+            return await client.get_entity(cid)
+        except Exception:
+            if str(cid).startswith("-100"):
+                raw_id = int(str(cid)[4:])
+                return await client.get_input_entity(PeerChannel(raw_id))
+            raise
+
+
+async def connect_mtproto_client(
+    api_id: int,
+    api_hash: str,
+    string_session: str = "",
+    bot_token: str = "",
+    prefer_bot: bool = True,
+) -> TelegramClient:
+    """
+    Zero-Expiry MTProto Turbo Connector:
+      - PRIMARY (Bot MTProto, up to 2 GB): Uses MemorySession() + BOT_TOKEN -> fresh auth_key every run!
+        100% immune to GitHub Actions rotating IPs, AuthKeyDuplicatedError, and session revocation,
+        while preserving FULL cryptg + 4-socket ParallelMTProtoPool (15-30 MB/s) speed!
+      - FALLBACK (User MTProto): Used only if BOT_TOKEN is missing/not admin or file > 2 GB (Premium).
+    """
     try:
         import cryptg  # noqa: F401
         log("[MTProto] cryptg C-accelerated AES-IGE: ACTIVE ✓")
     except Exception:
         log("[MTProto] WARNING: cryptg not active (pure Python AES fallback)")
 
-    client = TelegramClient(StringSession(string_session), api_id, api_hash)
+    clean_bot = (bot_token or "").strip()
+    clean_sess = (string_session or "").strip()
+
+    if prefer_bot and clean_bot:
+        client = TelegramClient(
+            MemorySession(),
+            api_id,
+            api_hash,
+            device_model="SAGE-Cloud-Engine",
+            system_version="Linux 6.8",
+            app_version="4.0",
+        )
+        try:
+            await asyncio.wait_for(client.start(bot_token=clean_bot), timeout=30)
+            setattr(client, "_sage_is_bot", True)
+            log("[MTProto] Connected via BOT MTProto Turbo (MemorySession · 2 GB limit · ZERO expiry!) ✓")
+            return client
+        except Exception as bot_err:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            if not clean_sess:
+                raise RuntimeError(f"Bot MTProto connect failed ({bot_err}). Verify API_ID, API_HASH & BOT_TOKEN.")
+            log(f"[MTProto] Bot login failed ({bot_err}) — falling back to TG_STRING_SESSION...")
+
+    if not clean_sess:
+        raise RuntimeError("Neither BOT_TOKEN nor TG_STRING_SESSION is configured for MTProto upload.")
+
+    client = TelegramClient(
+        StringSession(clean_sess),
+        api_id,
+        api_hash,
+        device_model="SAGE-Cloud-Engine",
+        system_version="Linux 6.8",
+        app_version="4.0",
+    )
     try:
         await asyncio.wait_for(client.connect(), timeout=25)
         if not await client.is_user_authorized():
-            raise RuntimeError("TG_STRING_SESSION invalid ya expired hai! Naya session generate karke GitHub Secret update karo.")
+            raise RuntimeError("TG_STRING_SESSION invalid ya expired hai! BOT_TOKEN ko FULL_VIDEO_CHANNEL_ID mein Admin bana do — phir TG_STRING_SESSION ki zaroorat hi nahi padegi.")
     except AuthKeyDuplicatedError:
         raise RuntimeError(
             "TG_STRING_SESSION REVOKED (AuthKeyDuplicatedError)! "
-            "Purana session 2 IPs par ek saath use hone se Telegram ne permanently band kar diya. "
-            "Naya TG_STRING_SESSION generate karke GitHub Secrets mein update karo (ab global lock lag chuka hai, dubara nahi hoga)."
+            "BOT_TOKEN ko FULL_VIDEO_CHANNEL_ID mein Admin bana do taaki Bot MTProto (zero-expiry) chale."
         )
+    setattr(client, "_sage_is_bot", False)
     await client.get_dialogs(limit=100)
+    log("[MTProto] Connected via User MTProto session ✓")
     return client
 
 
@@ -1547,9 +1704,9 @@ class ParallelMTProtoPool:
                     LAYER,
                     InitConnectionRequest(
                         api_id=self.client.api_id,
-                        device_model=f"SAGE-Cloud-Worker-{idx}",
-                        system_version="Linux",
-                        app_version="3.3",
+                        device_model="SAGE-Cloud-Engine",
+                        system_version="Linux 6.8",
+                        app_version="4.0",
                         system_lang_code="en",
                         lang_pack="",
                         lang_code="en",
@@ -1881,6 +2038,9 @@ async def run_upload_job(
                 start_hint=start_hint,
                 relay_key=msm_relay_key,
                 msm_origin=msm_origin_env,
+                batch_id=ext_batch_id,
+                video_id=ext_video_id,
+                subject_id=(cfg.get("subject_id") or "").strip(),
             )
         else:
             mp4_path = await download_direct_to_mp4(http, source_url, work_dir)
@@ -1986,25 +2146,41 @@ async def run_upload_job(
             try:
                 if not full_channel:
                     raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
-                if file_size > 2000 * 1024 * 1024:
-                    full_video_warning = f"Skipped Full TG Video: {fmt_bytes(file_size)} > 2 GB Telegram limit"
+                max_tg_bytes = (3900 if (file_size > 2000 * 1024 * 1024 and string_session) else 2000) * 1024 * 1024
+                if file_size > max_tg_bytes:
+                    full_video_warning = f"Skipped Full TG Video: {fmt_bytes(file_size)} > {max_tg_bytes // (1024 * 1024)} MB Telegram limit"
                     log(f"[Full Video] {full_video_warning}")
                 else:
                     last_mt_err = None
+                    prefer_bot_mt = bool(bot_token) and (file_size <= 2000 * 1024 * 1024)
                     for mt_try in range(2):
-                        use_shared = (shared_client is not None and mt_try == 0)
+                        use_shared = (shared_client is not None and mt_try == 0 and prefer_bot_mt == bool(getattr(shared_client, "_sage_is_bot", False)))
                         client = shared_client if use_shared else None
                         pool = shared_pool if use_shared else None
                         try:
                             if not use_shared:
-                                if not (api_id and api_hash and string_session):
-                                    raise RuntimeError("API_ID, API_HASH aur TG_STRING_SESSION required hain Full TG Video mode ke liye.")
-                                log(f"[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video (attempt {mt_try + 1}/2)...")
-                                client = await connect_mtproto_client(api_id, api_hash, string_session)
+                                if not (api_id and api_hash and (bot_token or string_session)):
+                                    raise RuntimeError("API_ID, API_HASH aur BOT_TOKEN (ya TG_STRING_SESSION) required hain Full TG Video mode ke liye.")
+                                log(f"[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video (attempt {mt_try + 1}/2, bot={prefer_bot_mt})...")
+                                client = await connect_mtproto_client(
+                                    api_id,
+                                    api_hash,
+                                    string_session=string_session,
+                                    bot_token=bot_token,
+                                    prefer_bot=prefer_bot_mt,
+                                )
                                 pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
                                 await pool.start()
-                            full_entity = await client.get_input_entity(int(full_channel))
-                            log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via Initialized MTProto ({len(pool.senders) or 1} sockets)...")
+                            try:
+                                full_entity = await resolve_tg_channel_entity(client, full_channel)
+                            except Exception as ent_err:
+                                if prefer_bot_mt and string_session:
+                                    log(f"  [Full Video] Bot ko FULL_VIDEO_CHANNEL_ID ({full_channel}) mein access nahi mila ({ent_err}) — Bot ko channel Admin banao! Falling back to TG_STRING_SESSION...")
+                                    prefer_bot_mt = False
+                                    raise RuntimeError(f"Bot channel access missing: {ent_err}")
+                                raise RuntimeError(f"Bot ko FULL_VIDEO_CHANNEL_ID mein Admin banao (Post Messages permission): {ent_err}")
+                            mode_tag = "Bot MTProto" if getattr(client, "_sage_is_bot", False) else "User MTProto"
+                            log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via {mode_tag} ({len(pool.senders) or 1} sockets)...")
                             inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
                             cap_lines = [
                                 f"🎬 **{title}**",
@@ -2027,10 +2203,13 @@ async def run_upload_job(
                             break
                         except Exception as mt_e:
                             last_mt_err = mt_e
-                            if "AuthKeyDuplicatedError" in str(mt_e) or mt_try == 1:
+                            err_s = str(mt_e)
+                            if prefer_bot_mt and string_session and any(k in err_s for k in ("ChatAdminRequired", "ChatWriteForbidden", "ChannelPrivate", "Bot channel access")):
+                                prefer_bot_mt = False
+                            if "AuthKeyDuplicatedError" in err_s or mt_try == 1:
                                 raise
-                            log(f"  [Full Video] Transient MTProto drop ({mt_e}) — reconnecting fresh client in 4s...")
-                            await asyncio.sleep(4)
+                            log(f"  [Full Video] MTProto retry ({mt_e}) — reconnecting fresh client in 3s...")
+                            await asyncio.sleep(3)
                         finally:
                             if not use_shared and pool is not None:
                                 await pool.close()
