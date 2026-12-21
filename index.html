@@ -362,12 +362,22 @@
     };
 
     $("clear-locks-btn").onclick = async () => {
-      if (!confirm("Clear all active upload locks? Only do this if a previous upload got stuck.")) return;
+      const clearExpiredOnly = confirm("Click OK to clear ONLY expired locks safely, or Cancel to force-clear all.");
+      if (clearExpiredOnly) {
+        const r = await fetch("/api/locks?expired_only=1", { method: "DELETE" });
+        const d = await r.json().catch(() => ({}));
+        if (d.ok) {
+          showToast(`Cleared ${d.changes || 0} expired lock(s) ✓`);
+          loadVault(false);
+        }
+        return;
+      }
+      if (!confirm("Force clear ALL active upload locks? Only use if no GitHub Actions workflow is running.")) return;
       const r = await fetch("/api/locks", { method: "DELETE" });
-      const d = await r.json();
+      const d = await r.json().catch(() => ({}));
       if (d.ok) {
         $("st-locks").textContent = "0";
-        showToast("All stuck upload locks cleared ✓");
+        showToast("All upload locks cleared ✓");
       }
     };
 
@@ -514,6 +524,7 @@
               <span class="pill">${fmtSize(v.file_size)}</span>
               <span class="pill">${fmtDur(v.duration)}</span>
               <span class="pill">${esc(v.mode)}</span>
+              <span class="pill" style="${(v.status || 'VERIFIED') === 'VERIFIED' ? 'color:#6ee7b7;border-color:rgba(16,185,129,0.4);' : 'color:#fde047;border-color:rgba(234,179,8,0.4);'}">${esc(v.status || "VERIFIED")}</span>
               <span>${v.total_chunks} chunks</span>
               ${v.full_msg_id ? `<span>TG #${v.full_msg_id}</span>` : ""}
               ${dt ? `<span>${esc(dt)}</span>` : ""}
@@ -524,6 +535,7 @@
             ${v.stream_url ? `<button class="btn btn-sm play-btn">▶ Play</button>` : ""}
             ${v.stream_url ? `<button class="btn btn-ghost btn-sm copy-s">Copy URL</button>` : ""}
             ${v.download_url ? `<button class="btn btn-ghost btn-sm copy-d">DL Link</button>` : ""}
+            ${v.probe_url ? `<button class="btn btn-ghost btn-sm probe-btn" title="Verify stream integrity">Probe</button>` : ""}
             <button class="btn btn-ghost btn-sm ren-btn" title="Rename title">✏️</button>
             <button class="btn btn-ghost btn-sm del-btn" style="color:#fca5a5;">Delete</button>
           </div>
@@ -547,6 +559,27 @@
             ev.target.textContent = "Copied ✓";
             setTimeout(() => (ev.target.textContent = "DL Link"), 1200);
           };
+          const pBtn = el.querySelector(".probe-btn");
+          if (pBtn) {
+            pBtn.onclick = async () => {
+              pBtn.disabled = true;
+              pBtn.textContent = "Probing...";
+              try {
+                const pr = await fetch(v.probe_url);
+                const pd = await pr.json().catch(() => ({}));
+                if (pr.ok && pd.ok) {
+                  showToast(`Probe VERIFIED ✓ (${pd.totalChunks} chunks, head=${pd.headValid}, tail=${pd.tailCheckOk}, ${pd.ms}ms)`);
+                } else {
+                  showToast(`Probe FAILED: ${pd.manifestError || pd.error || ("HTTP " + pr.status)}`, true);
+                }
+              } catch (e) {
+                showToast("Probe error: " + e.message, true);
+              } finally {
+                pBtn.disabled = false;
+                pBtn.textContent = "Probe";
+              }
+            };
+          }
         }
         el.querySelector(".ren-btn").onclick = async () => {
           const next = prompt("Enter new title:", v.title);
