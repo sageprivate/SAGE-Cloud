@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_url:
-        description: "HLS (.m3u8) ya Direct Video URL"
+        description: "HLS (.m3u8), DASH (.mpd), or Direct MP4 URL"
         required: true
         type: string
       title:
@@ -21,7 +21,7 @@ on:
           - chunks_only
           - full_only
       quality:
-        description: "Target Quality (HLS ke liye)"
+        description: "Target Quality (HLS / DASH)"
         required: false
         default: "480p"
         type: string
@@ -35,13 +35,18 @@ on:
         required: false
         default: ""
         type: string
+      subject_id:
+        description: "Optional Subject ID (passed only when genuinely present)"
+        required: false
+        default: ""
+        type: string
       extra_ids:
         description: "Optional comma-separated alternate IDs"
         required: false
         default: ""
         type: string
       proxy_base:
-        description: "Optional fallback media proxy URL"
+        description: "Optional authorized fallback media relay URL"
         required: false
         default: ""
         type: string
@@ -55,25 +60,28 @@ on:
         required: false
         default: ""
         type: string
+      job_id:
+        description: "Optional existing S.A.G.E D1 job_id to resume from checkpoints"
+        required: false
+        default: ""
+        type: string
       force_reupload:
         description: "Force Re-Upload / Overwrite existing backup (true/false)"
         required: false
         default: "false"
         type: string
 
-# CRITICAL: Shared global lock with sage-auto-archiver.yml so two GitHub IPs NEVER
-# use TG_STRING_SESSION simultaneously (permanently prevents AuthKeyDuplicatedError!)
 permissions:
   contents: read
 
 concurrency:
-  group: sage-manual-uploader-${{ github.event.inputs.video_id || github.run_id }}
+  group: sage-upload-${{ github.event.inputs.batch_id || 'manual' }}-${{ github.event.inputs.video_id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   turbo-upload:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 50
 
     steps:
       - name: Checkout Uploader Scripts
@@ -88,26 +96,26 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Restore Pre-Built MTProto Venv Cache
+      - name: Restore Pinned Python Venv Cache
         id: cache-venv
         uses: actions/cache@v4
         with:
           path: /tmp/sage-venv
-          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v5
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/requirements.txt') }}
 
-      - name: Install MTProto Turbo Dependencies (Cached)
+      - name: Install Pinned Dependencies
         run: |
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
             python -m venv /tmp/sage-venv
-            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q \
-              telethon cryptg aiohttp cryptography curl_cffi
+            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q -r scripts/requirements.txt
           else
-            echo "MTProto Turbo venv restored from cache (~2s)!"
+            echo "Pinned venv restored from cache."
           fi
-          /tmp/sage-venv/bin/python -c "import telethon, cryptg, aiohttp, cryptography, curl_cffi; print('Deps OK: cryptg + curl_cffi Chrome-TLS READY')"
+          /tmp/sage-venv/bin/python -c "import telethon, cryptg, aiohttp, cryptography; print('Dependencies verified OK')"
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          command -v ffprobe >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
-      - name: Run S.A.G.E Cloud MTProto Engine
+      - name: Run S.A.G.E Cloud Verified Backup Engine
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
@@ -125,9 +133,11 @@ jobs:
           TARGET_QUALITY: ${{ github.event.inputs.quality }}
           EXT_VIDEO_ID: ${{ github.event.inputs.video_id }}
           EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
+          EXT_SUBJECT_ID: ${{ github.event.inputs.subject_id }}
           EXTRA_IDS: ${{ github.event.inputs.extra_ids }}
           PROXY_BASE: ${{ github.event.inputs.proxy_base || secrets.PROXY_BASE }}
           CLEAR_KEYS: ${{ github.event.inputs.clear_keys }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
+          RESUME_JOB_ID: ${{ github.event.inputs.job_id }}
           FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py

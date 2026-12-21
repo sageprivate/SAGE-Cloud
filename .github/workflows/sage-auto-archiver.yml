@@ -2,7 +2,6 @@ name: S.A.G.E Cloud Auto-Archiver (Cron)
 
 on:
   schedule:
-    # Every 20 min between 01:00-19:59 UTC (~6:30 AM - 1:20 AM IST — catches overtime & late-night classes!)
     - cron: "*/20 1-19 * * *"
   workflow_dispatch:
     inputs:
@@ -21,18 +20,16 @@ on:
           - chunks_only
           - full_only
       quality:
-        description: "HLS Quality"
+        description: "HLS / DASH Quality"
         required: false
         default: "480p"
         type: string
       max_per_run:
-        description: "Max ended lectures per run (default: 8, up to 12, fair Round-Robin across all batches)"
+        description: "Max ended lectures planned per run (default: 6, up to 12; each runs as an independent matrix job)"
         required: false
-        default: "8"
+        default: "6"
         type: string
 
-# CRITICAL: Shared global lock with sage-uploader.yml so cron & manual runs NEVER
-# connect with TG_STRING_SESSION from two GitHub IPs at the same time!
 permissions:
   contents: read
 
@@ -41,9 +38,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  auto-archive:
+  scan-and-plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 55
+    timeout-minutes: 10
+    outputs:
+      has_items: ${{ steps.plan.outputs.has_items }}
+      items_json: ${{ steps.plan.outputs.items_json }}
 
     steps:
       - name: Checkout Archiver Scripts
@@ -58,25 +58,75 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Restore Pre-Built MTProto Venv Cache
+      - name: Restore Pinned Python Venv Cache
         id: cache-venv
         uses: actions/cache@v4
         with:
           path: /tmp/sage-venv
-          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-v5
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/requirements.txt') }}
 
-      - name: Install MTProto Dependencies (Cached)
+      - name: Install Pinned Dependencies
         run: |
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
             python -m venv /tmp/sage-venv
-            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q \
-              telethon cryptg aiohttp cryptography curl_cffi
-          else
-            echo "MTProto Turbo venv restored from cache (~2s)!"
+            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q -r scripts/requirements.txt
+          fi
+
+      - name: Scan Batches & Build Resumable Matrix Plan
+        id: plan
+        env:
+          SAGE_CLOUD_URL: ${{ secrets.SAGE_CLOUD_URL }}
+          SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
+          MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
+          MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
+          PROXY_BASE: ${{ secrets.PROXY_BASE }}
+          AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
+          UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
+          TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
+          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '6' }}
+        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py --plan-only
+
+  archive-lecture:
+    needs: scan-and-plan
+    if: needs.scan-and-plan.outputs.has_items == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        item: ${{ fromJson(needs.scan-and-plan.outputs.items_json) }}
+
+    steps:
+      - name: Checkout Archiver Scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/
+
+      - name: Setup Python 3.11
+        id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Pinned Python Venv Cache
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sage-venv
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/requirements.txt') }}
+
+      - name: Install Pinned Dependencies & FFmpeg
+        run: |
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
+            python -m venv /tmp/sage-venv
+            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q -r scripts/requirements.txt
           fi
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          command -v ffprobe >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
-      - name: Run Auto-Archiver + Live DVR Lock
+      - name: Archive & Verify Independent Lecture
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
@@ -89,8 +139,7 @@ jobs:
           MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
           MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
           PROXY_BASE: ${{ secrets.PROXY_BASE }}
-          AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
           UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
           TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
-          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '8' }}
-        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py
+          ITEM_JSON: ${{ toJson(matrix.item) }}
+        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py --single-item-json "$ITEM_JSON"
