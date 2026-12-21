@@ -37,6 +37,7 @@ if _SCRIPT_DIR not in sys.path:
 from sage_reliability import (  # noqa: E402
     BackupJobTracker,
     BackupState,
+    TERMINAL_STATES,
     ErrorCategory,
     ErrorDiagnostic,
     LeaseManager,
@@ -2182,7 +2183,7 @@ async def upload_chunks_via_bot_api(
 ) -> tuple[list[dict], int]:
     total_chunks = math.ceil(file_size / chunk_size)
     base_url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-    reusable = dict(reusable_chunks or {})
+    reusable = {int(k): v for k, v in (reusable_chunks or {}).items() if 0 <= int(k) < total_chunks}
     reused_count = len(reusable)
     log(
         f"[Chunks] Preparing {total_chunks} chunks ({fmt_bytes(file_size)}) via Telegram Bot API "
@@ -2720,6 +2721,7 @@ async def run_upload_job(
     msm_callback = (cfg.get("msm_callback_url") or "").strip()
     existing_stream_url = (cfg.get("existing_stream_url") or "").strip()
     force_reupload = str(cfg.get("force_reupload") or "").strip().lower() in ("1", "true", "yes")
+    explicit_retry = force_reupload or str(cfg.get("explicit_retry") or cfg.get("retry_failed") or "").strip().lower() in ("1", "true", "yes")
     req_job_id = (cfg.get("job_id") or "").strip()
     run_id = (cfg.get("run_id") or os.environ.get("GITHUB_RUN_ID") or "").strip()
     ext_key = build_ext_key(ext_batch_id, ext_video_id)
@@ -2796,7 +2798,7 @@ async def run_upload_job(
                     recommendation="Retry once competing upload releases lease."
                 ))
 
-        idempotency_key = f"{ext_key}:{mode}" if (ext_key and not force_reupload) else ""
+        idempotency_key = f"{ext_key}:{mode}" if (ext_key and not explicit_retry) else ""
         await tracker.init_or_resume(
             title=title,
             mode=mode,
@@ -2806,13 +2808,52 @@ async def run_upload_job(
             job_id=req_job_id,
             idempotency_key=idempotency_key,
             force_new=force_reupload,
+            explicit_retry=explicit_retry,
             run_id=run_id,
         )
+
+        # Never automatically resume or transition a terminal FAILED_PERMANENT job!
+        if tracker.skipped_terminal or tracker.state == BackupState.FAILED_PERMANENT:
+            t_job = tracker.terminal_job or {}
+            orig_cat = str(t_job.get("failure_category") or "FAILED_PERMANENT")
+            orig_stage = str(t_job.get("failure_stage") or "unknown")
+            orig_detail = redact_secrets(t_job.get("failure_detail") or "Terminal failure recorded in previous run.", 240)
+            report.job_id = tracker.job_id
+            report.backup_id = tracker.backup_id
+            report.state = BackupState.FAILED_PERMANENT.value
+            report.failure_category = orig_cat
+            report.failure_detail = orig_detail
+            report.recovery_recommendation = (
+                f"Skipped automatic resume of terminal FAILED_PERMANENT job {tracker.job_id} "
+                f"(stage={orig_stage}, cat={orig_cat}). Use explicit retry (force_reupload=true or POST /api/jobs/{tracker.job_id}/retry) after resolving root cause."
+            )
+            report.elapsed_sec = int(time.time() - t_start)
+            log(f"[Skip-Terminal] Skipping FAILED_PERMANENT job {tracker.job_id} (stage={orig_stage}, cat={orig_cat}): {orig_detail}")
+            return {
+                "status": "skipped_permanent_failure",
+                "state": BackupState.FAILED_PERMANENT.value,
+                "resumed": False,
+                "skipped_terminal": True,
+                "job_id": tracker.job_id,
+                "id": tracker.backup_id,
+                "title": title,
+                "elapsed": report.elapsed_sec,
+                "failure_stage": orig_stage,
+                "failure_category": orig_cat,
+                "failure_detail": orig_detail,
+                "report": report.to_safe_dict(),
+                "report_md": report.format_markdown(),
+            }
+
         sage_id = tracker.backup_id
         report.job_id = tracker.job_id
         report.backup_id = sage_id
-        if tracker.resumed:
-            log(f"[Resume] Resumed job {tracker.job_id} (backup={mask_id(sage_id)}, state={tracker.state.value}, checkpoints={len(tracker.checkpoints)})")
+        if tracker.retried:
+            log(f"[Retry-Queued] Created fresh retry job {tracker.job_id} (parent={tracker.parent_job_id}, backup={mask_id(sage_id)}, state={tracker.state.value}, reused_checkpoints={len(tracker.checkpoints)})")
+        elif tracker.resumed:
+            log(f"[Resume] Resumed active job {tracker.job_id} (backup={mask_id(sage_id)}, state={tracker.state.value}, checkpoints={len(tracker.checkpoints)})")
+        else:
+            log(f"[New Job] Queued job {tracker.job_id} (backup={mask_id(sage_id)}, state={tracker.state.value})")
 
         await tracker.transition(BackupState.DOWNLOADING)
         msm_origin_env = (cfg.get("msm_origin") or "").strip().rstrip("/")
@@ -2993,6 +3034,8 @@ async def run_upload_job(
                         recommendation="Configure CHUNK_CHANNEL_ID and BOT_TOKEN secrets."
                     ))
                 reusable = tracker.reusable_chunks_for_file(file_size, sha256, effective_chunk_size)
+                report.chunks_reused = len(reusable)
+                report.chunks_ok = len(reusable)
                 await tracker.transition(BackupState.UPLOADING_CHUNKS)
                 chunks_meta, reused_n = await upload_chunks_via_bot_api(
                     http, bot_token, chunk_channel, mp4_path, file_size, sage_id,
@@ -3166,11 +3209,13 @@ async def run_upload_job(
         )
         fail_state = BackupState.FAILED_RETRYABLE if diag.retryable else BackupState.FAILED_PERMANENT
         report.state = fail_state.value
+        if report.chunks_total > 0 and tracker.checkpoints:
+            report.chunks_ok = max(report.chunks_ok, min(report.chunks_total, len(tracker.checkpoints)))
         report.failure_category = diag.category.value
         report.failure_detail = diag.message
         report.recovery_recommendation = diag.recommendation
         report.elapsed_sec = int(time.time() - t_start)
-        if tracker.job_id:
+        if tracker.job_id and tracker.state not in TERMINAL_STATES:
             try:
                 await tracker.transition(
                     fail_state,
@@ -3215,6 +3260,7 @@ async def main():
         "clear_keys": os.environ.get("CLEAR_KEYS", ""),
         "msm_callback_url": os.environ.get("MSM_CALLBACK_URL", ""),
         "job_id": os.environ.get("RESUME_JOB_ID", ""),
+        "explicit_retry": os.environ.get("EXPLICIT_RETRY", "false"),
         "force_reupload": os.environ.get("FORCE_REUPLOAD", "false"),
     }
     res = await run_upload_job(cfg)
