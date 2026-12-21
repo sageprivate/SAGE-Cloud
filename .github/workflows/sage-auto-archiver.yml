@@ -2,6 +2,7 @@ name: S.A.G.E Cloud Auto-Archiver (Cron)
 
 on:
   schedule:
+    # Every 20 min between 01:00-19:59 UTC (~6:30 AM - 1:20 AM IST)
     - cron: "*/20 1-19 * * *"
   workflow_dispatch:
     inputs:
@@ -25,9 +26,9 @@ on:
         default: "480p"
         type: string
       max_per_run:
-        description: "Max ended lectures planned per run (default: 6, up to 12; each runs as an independent matrix job)"
+        description: "Max ended lectures per run (default: 8, fair Round-Robin across all batches)"
         required: false
-        default: "6"
+        default: "8"
         type: string
 
 permissions:
@@ -38,64 +39,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scan-and-plan:
+  auto-archive:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      has_items: ${{ steps.plan.outputs.has_items }}
-      items_json: ${{ steps.plan.outputs.items_json }}
-
-    steps:
-      - name: Checkout Archiver Scripts
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout: |
-            scripts/
-
-      - name: Setup Python 3.11
-        id: py
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Restore Pinned Python Venv Cache
-        id: cache-venv
-        uses: actions/cache@v4
-        with:
-          path: /tmp/sage-venv
-          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/requirements.txt') }}
-
-      - name: Install Pinned Dependencies
-        run: |
-          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
-            python -m venv /tmp/sage-venv
-            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q -r scripts/requirements.txt
-          fi
-
-      - name: Scan Batches & Build Resumable Matrix Plan
-        id: plan
-        env:
-          SAGE_CLOUD_URL: ${{ secrets.SAGE_CLOUD_URL }}
-          SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
-          MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
-          MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
-          PROXY_BASE: ${{ secrets.PROXY_BASE }}
-          AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
-          UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
-          TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
-          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '6' }}
-        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py --plan-only
-
-  archive-lecture:
-    needs: scan-and-plan
-    if: needs.scan-and-plan.outputs.has_items == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        item: ${{ fromJson(needs.scan-and-plan.outputs.items_json) }}
+    timeout-minutes: 55
 
     steps:
       - name: Checkout Archiver Scripts
@@ -122,11 +68,13 @@ jobs:
           if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
             python -m venv /tmp/sage-venv
             /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q -r scripts/requirements.txt
+          else
+            echo "Pinned venv restored from cache."
           fi
           command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
           command -v ffprobe >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
-      - name: Archive & Verify Independent Lecture
+      - name: Run Auto-Archiver + Live DVR Lock
         env:
           API_ID: ${{ secrets.API_ID }}
           API_HASH: ${{ secrets.API_HASH }}
@@ -139,7 +87,9 @@ jobs:
           MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
           MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
           PROXY_BASE: ${{ secrets.PROXY_BASE }}
+          AUTO_BATCH_IDS: ${{ github.event.inputs.batch_ids || secrets.AUTO_BATCH_IDS }}
           UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
           TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
-          ITEM_JSON: ${{ toJson(matrix.item) }}
-        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py --single-item-json "$ITEM_JSON"
+          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '8' }}
+          SOFT_TIME_BUDGET_SEC: "2700"
+        run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py
