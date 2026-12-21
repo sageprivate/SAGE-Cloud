@@ -475,5 +475,49 @@ class TestHlsCloudFrontAuth(unittest.TestCase):
             self.assertEqual(fh.read(), seg0)
 
 
+    # 10. ?seg=<b64> encoded CDN segment falls back to authorized MSM /g/dl-proxy when direct & external proxy return 403 Host Not Allowed
+    def test_10_seg_chunk_routes_via_msm_dl_proxy_when_direct_and_proxy_403(self):
+        decoded_cdn = "https://f-cdn.b-s1-qbg.de5.net/chunk_0001.mp4"
+        seg_b64 = base64.urlsafe_b64encode(decoded_cdn.encode("utf-8")).decode("ascii").rstrip("=")
+        seg_url_in_m3u8 = f"https://pw.studyparcham.in/api/fetch?seg={seg_b64}"
+        master_url = "https://studyx1.pages.dev/g/relay-fetch?batchId=b10&videoId=v10"
+        m3u8 = f"#EXTM3U\n#EXTINF:240.0,\n{seg_url_in_m3u8}\n#EXT-X-ENDLIST\n"
+        seg0 = make_fake_seg(b"t10_fcdn_seg0")
+        dl_proxy_calls = []
+
+        def handler(method, url, headers, jb):
+            if method == "GET" and "/g/relay-fetch" in url and "batchId=b10" in url:
+                return FakeResp(200, m3u8, url=url)
+            if method == "GET" and "f-cdn.b-s1-qbg.de5.net" in url:
+                if "ext-proxy.example" in url:
+                    return FakeResp(403, "Host Not Allowed")
+                return FakeResp(403, "Direct GitHub IP blocked")
+            if method == "POST" and url == "https://studyx1.pages.dev/g/dl-proxy":
+                self.assertEqual(headers.get("X-MSM-Relay-Key"), "rk_10")
+                dl_proxy_calls.append(jb.get("url"))
+                return FakeResp(200, seg0, headers={"X-MSM-Chunk-Ok": "1"}, url=url)
+            return FakeResp(400, '{"ok":false,"error":"Unexpected route"}')
+
+        http = RecordingHttpMock(handler)
+        out_path, _, dl_meta = asyncio.run(
+            smu.download_hls_to_mp4(
+                http,
+                master_url,
+                "480p",
+                self.tmp,
+                proxy_base="https://ext-proxy.example",
+                relay_key="rk_10",
+                msm_origin="https://studyx1.pages.dev",
+                batch_id="b10",
+                video_id="v10",
+                skip_remux=True,
+            )
+        )
+        self.assertEqual(dl_proxy_calls, [decoded_cdn])
+        self.assertEqual(dl_meta["segments_ok"], 1)
+        with open(out_path, "rb") as fh:
+            self.assertEqual(fh.read(), seg0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
