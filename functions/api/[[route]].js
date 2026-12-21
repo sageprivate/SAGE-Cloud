@@ -1,6 +1,9 @@
 import {
   BACKUP_STATE_SET,
   CORS_HEADERS,
+  RESUMABLE_BACKUP_STATES,
+  TERMINAL_BACKUP_STATES,
+  isValidBackupTransition,
   buildExtKey,
   ensureSchema,
   jsonRes,
@@ -372,6 +375,127 @@ export async function onRequest(context) {
     return jsonRes({ ok: false, error: "owner_id required to release upload lock safely." }, 400);
   }
 
+  async function createExplicitRetryJob(origJob, { titleOverride = "", modeOverride = "", runId = null, sourceTagOverride = "" } = {}) {
+    const now = Date.now();
+    // Duplicate-retry guard: never create a second active retry job for the same parent_job_id or ext_key
+    let activeRetry = await env.DB.prepare(
+      `SELECT * FROM backup_jobs
+       WHERE parent_job_id = ? AND state NOT IN ('VERIFIED', 'FAILED_PERMANENT')
+       ORDER BY updated_at DESC LIMIT 1`
+    ).bind(origJob.job_id).first();
+    if (!activeRetry && origJob.ext_key) {
+      activeRetry = await env.DB.prepare(
+        `SELECT * FROM backup_jobs
+         WHERE ext_key = ? AND state NOT IN ('VERIFIED', 'FAILED_PERMANENT')
+         ORDER BY updated_at DESC LIMIT 1`
+      ).bind(origJob.ext_key).first();
+    }
+    if (activeRetry) {
+      const ckptRes = await env.DB.prepare(
+        `SELECT chunk_index, byte_start, byte_end, expected_size, chunk_sha256, bot_file_id, msg_id, status, updated_at
+         FROM backup_chunk_checkpoints WHERE job_id = ? ORDER BY chunk_index ASC`
+      ).bind(activeRetry.job_id).all();
+      return {
+        ok: true,
+        resumed: true,
+        retried: false,
+        duplicate_retry_prevented: true,
+        parent_job_id: origJob.job_id,
+        job: activeRetry,
+        chunks: ckptRes.results || [],
+      };
+    }
+
+    // Copy only valid UPLOADED/VERIFIED checkpoints from the failed job (never silently discard completed chunks)
+    const prevCkptsRes = await env.DB.prepare(
+      `SELECT chunk_index, byte_start, byte_end, expected_size, chunk_sha256, bot_file_id, msg_id, status
+       FROM backup_chunk_checkpoints
+       WHERE job_id = ? AND status IN ('UPLOADED', 'VERIFIED') AND bot_file_id IS NOT NULL AND bot_file_id != ''
+       ORDER BY chunk_index ASC`
+    ).bind(origJob.job_id).all();
+    const validCkpts = (prevCkptsRes.results || []).filter(
+      (c) => Number.isInteger(Number(c.chunk_index)) && Number(c.expected_size) > 0 && Number(c.byte_end) - Number(c.byte_start) + 1 === Number(c.expected_size)
+    );
+
+    const newJobId = `job_${randomHex(8)}`;
+    const hasReusable = validCkpts.length > 0;
+    const newBackupId = hasReusable && origJob.backup_id ? String(origJob.backup_id) : `sg_${randomHex(6)}`;
+    const nextRetryCount = Number(origJob.retry_count || 0) + 1;
+    const retryIdemKey = `retry:${origJob.job_id}:${nextRetryCount}:${randomHex(3)}`;
+
+    const stmts = [
+      env.DB.prepare(
+        `INSERT INTO backup_jobs
+         (job_id, parent_job_id, backup_id, ext_key, idempotency_key, title, mode, state,
+          file_size, expected_chunks, duration, width, height, sha256, source_tag,
+          failure_stage, failure_category, failure_detail, retry_count, run_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'RETRY_QUEUED',
+                 ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 NULL, NULL, NULL, ?15, ?16, ?17, ?17)`
+      ).bind(
+        newJobId,
+        origJob.job_id,
+        newBackupId,
+        origJob.ext_key || null,
+        retryIdemKey,
+        titleOverride || origJob.title || "SAGE Lecture",
+        modeOverride || origJob.mode || "dual",
+        hasReusable ? Number(origJob.file_size || 0) : 0,
+        hasReusable ? Number(origJob.expected_chunks || 0) : 0,
+        hasReusable ? Number(origJob.duration || 0) : 0,
+        hasReusable ? Number(origJob.width || 0) : 0,
+        hasReusable ? Number(origJob.height || 0) : 0,
+        hasReusable ? (origJob.sha256 || null) : null,
+        sourceTagOverride || origJob.source_tag || "sage-cloud",
+        nextRetryCount,
+        runId,
+        now
+      ),
+    ];
+
+    for (const ck of validCkpts) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO backup_chunk_checkpoints
+           (job_id, backup_id, chunk_index, byte_start, byte_end, expected_size, chunk_sha256, bot_file_id, msg_id, status, updated_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`
+        ).bind(
+          newJobId,
+          newBackupId,
+          Number(ck.chunk_index),
+          Number(ck.byte_start),
+          Number(ck.byte_end),
+          Number(ck.expected_size),
+          ck.chunk_sha256 || null,
+          String(ck.bot_file_id),
+          ck.msg_id ? Number(ck.msg_id) : null,
+          String(ck.status || "UPLOADED"),
+          now
+        )
+      );
+    }
+
+    for (let i = 0; i < stmts.length; i += 40) {
+      await env.DB.batch(stmts.slice(i, i + 40));
+    }
+
+    const created = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE job_id = ? LIMIT 1`).bind(newJobId).first();
+    const copiedCkpts = await env.DB.prepare(
+      `SELECT chunk_index, byte_start, byte_end, expected_size, chunk_sha256, bot_file_id, msg_id, status, updated_at
+       FROM backup_chunk_checkpoints WHERE job_id = ? ORDER BY chunk_index ASC`
+    ).bind(newJobId).all();
+
+    return {
+      ok: true,
+      resumed: false,
+      retried: true,
+      duplicate_retry_prevented: false,
+      parent_job_id: origJob.job_id,
+      job: created,
+      chunks: copiedCkpts.results || [],
+    };
+  }
+
   if (route === "jobs/init" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
     const title = String(body.title || "SAGE Lecture").trim().slice(0, 140);
@@ -380,53 +504,107 @@ export async function onRequest(context) {
     const reqJobId = String(body.job_id || "").trim().slice(0, 80);
     const idempotencyKey = String(body.idempotency_key || "").trim().slice(0, 160) || null;
     const forceNew = body.force_new === true || String(body.force_new || "").toLowerCase() === "true";
+    const explicitRetry = body.explicit_retry === true || String(body.explicit_retry || "").toLowerCase() === "true" || forceNew;
     const runId = String(body.run_id || "").trim().slice(0, 80) || null;
     const sourceTag = String(body.source_tag || body.batch_id || "sage-cloud").trim().slice(0, 120);
     const now = Date.now();
 
-    let job = null;
+    // 1. Look up genuinely resumable (non-terminal) job ONLY
+    let activeJob = null;
+    let terminalJob = null;
+
     if (reqJobId) {
-      job = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE job_id = ? LIMIT 1`).bind(reqJobId).first();
+      const byId = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE job_id = ? LIMIT 1`).bind(reqJobId).first();
+      if (byId) {
+        if (TERMINAL_BACKUP_STATES.has(byId.state)) terminalJob = byId;
+        else activeJob = byId;
+      }
     }
-    if (!job && idempotencyKey && !forceNew) {
-      job = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE idempotency_key = ? LIMIT 1`).bind(idempotencyKey).first();
+    if (!activeJob && idempotencyKey && !forceNew) {
+      const byIdem = await env.DB.prepare(
+        `SELECT * FROM backup_jobs WHERE idempotency_key = ? LIMIT 1`
+      ).bind(idempotencyKey).first();
+      if (byIdem) {
+        if (TERMINAL_BACKUP_STATES.has(byIdem.state)) terminalJob = terminalJob || byIdem;
+        else activeJob = byIdem;
+      }
     }
-    if (!job && extKey && !forceNew) {
-      job = await env.DB.prepare(
+    if (!activeJob && extKey) {
+      activeJob = await env.DB.prepare(
         `SELECT * FROM backup_jobs
          WHERE ext_key = ? AND state NOT IN ('VERIFIED', 'FAILED_PERMANENT')
          ORDER BY updated_at DESC LIMIT 1`
       ).bind(extKey).first();
     }
 
-    if (job) {
+    // Resume genuinely resumable active job
+    if (activeJob) {
       const ckptRes = await env.DB.prepare(
         `SELECT chunk_index, byte_start, byte_end, expected_size, chunk_sha256, bot_file_id, msg_id, status, updated_at
          FROM backup_chunk_checkpoints
          WHERE job_id = ? ORDER BY chunk_index ASC`
-      ).bind(job.job_id).all();
+      ).bind(activeJob.job_id).all();
       await env.DB.prepare(
         `UPDATE backup_jobs SET run_id = COALESCE(?, run_id), updated_at = ? WHERE job_id = ?`
-      ).bind(runId, now, job.job_id).run().catch(() => {});
+      ).bind(runId, now, activeJob.job_id).run().catch(() => {});
       return jsonRes({
         ok: true,
         resumed: true,
-        job,
+        job: activeJob,
         chunks: ckptRes.results || [],
       });
     }
 
-    const newJobId = reqJobId || `job_${randomHex(8)}`;
+    // 2. Check if most recent job for extKey is terminal FAILED_PERMANENT
+    if (!terminalJob && extKey) {
+      const latestExt = await env.DB.prepare(
+        `SELECT * FROM backup_jobs WHERE ext_key = ? ORDER BY updated_at DESC LIMIT 1`
+      ).bind(extKey).first();
+      if (latestExt && latestExt.state === "FAILED_PERMANENT") {
+        terminalJob = latestExt;
+      }
+    }
+
+    if (terminalJob && terminalJob.state === "FAILED_PERMANENT") {
+      // NEVER automatically resume a terminal FAILED_PERMANENT job!
+      if (!explicitRetry) {
+        return jsonRes({
+          ok: true,
+          resumed: false,
+          skipped_terminal: true,
+          terminal_job: terminalJob,
+          job: terminalJob,
+          chunks: [],
+        });
+      }
+      // Controlled explicit retry: preserve original failed job & create linked RETRY_QUEUED job
+      const retryRes = await createExplicitRetryJob(terminalJob, {
+        titleOverride: title,
+        modeOverride: mode,
+        runId,
+        sourceTagOverride: sourceTag,
+      });
+      return jsonRes(retryRes);
+    }
+
+    // 3. Create brand-new QUEUED job (avoid colliding with any historical VERIFIED idempotency_key)
+    let safeIdemKey = idempotencyKey;
+    if (safeIdemKey) {
+      const dupIdem = await env.DB.prepare(`SELECT job_id FROM backup_jobs WHERE idempotency_key = ? LIMIT 1`).bind(safeIdemKey).first();
+      if (dupIdem) safeIdemKey = `${safeIdemKey}:${randomHex(4)}`;
+    }
+
+    const newJobId = (reqJobId && !terminalJob) ? reqJobId : `job_${randomHex(8)}`;
     const backupId = String(body.backup_id || `sg_${randomHex(6)}`).trim().slice(0, 48);
     await env.DB.prepare(
       `INSERT INTO backup_jobs
-       (job_id, backup_id, ext_key, idempotency_key, title, mode, state, source_tag, run_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)`
+       (job_id, parent_job_id, backup_id, ext_key, idempotency_key, title, mode, state, source_tag, run_id, created_at, updated_at)
+       VALUES (?, NULL, ?, ?, ?, ?, ?, 'QUEUED', ?, ?, ?, ?)`
     ).bind(
       newJobId,
       backupId,
       extKey || null,
-      idempotencyKey,
+      safeIdemKey,
       title,
       mode,
       sourceTag,
@@ -439,6 +617,32 @@ export async function onRequest(context) {
     return jsonRes({ ok: true, resumed: false, job: created, chunks: [] });
   }
 
+  // --- CONTROLLED EXPLICIT RETRY ENDPOINT (POST /api/jobs/:jobId/retry) ---
+  if (pathParts[0] === "jobs" && pathParts[1] && pathParts[2] === "retry" && request.method === "POST") {
+    const failedJobId = pathParts[1];
+    const body = await request.json().catch(() => ({}));
+    const origJob = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE job_id = ? LIMIT 1`).bind(failedJobId).first();
+    if (!origJob) return jsonRes({ ok: false, error: "Job not found" }, 404);
+    if (origJob.state === "VERIFIED") {
+      return jsonRes({ ok: false, error: "Cannot retry a VERIFIED backup job." }, 409);
+    }
+    if (origJob.state !== "FAILED_PERMANENT" && origJob.state !== "FAILED_RETRYABLE") {
+      return jsonRes({
+        ok: true,
+        resumed: true,
+        duplicate_retry_prevented: true,
+        job: origJob,
+        message: `Job is already active in state ${origJob.state}.`,
+      });
+    }
+    const retryRes = await createExplicitRetryJob(origJob, {
+      titleOverride: body.title ? String(body.title).trim().slice(0, 140) : "",
+      modeOverride: body.mode ? String(body.mode).trim().toLowerCase() : "",
+      runId: body.run_id ? String(body.run_id).trim().slice(0, 80) : null,
+    });
+    return jsonRes(retryRes, retryRes.retried ? 201 : 200);
+  }
+
   if (route === "jobs" && request.method === "GET") {
     const stateFilter = (url.searchParams.get("state") || "").trim().toUpperCase();
     const extFilter = (url.searchParams.get("ext_key") || "").trim();
@@ -448,7 +652,9 @@ export async function onRequest(context) {
     const where = [];
     const binds = [];
     if (resumableOnly) {
-      where.push(`state IN ('CHUNKS_PARTIALLY_UPLOADED', 'CHUNKS_UPLOADED', 'D1_REGISTERED', 'FAILED_RETRYABLE')`);
+      const ph = RESUMABLE_BACKUP_STATES.map(() => "?").join(", ");
+      where.push(`state IN (${ph})`);
+      binds.push(...RESUMABLE_BACKUP_STATES);
     } else if (stateFilter && BACKUP_STATE_SET.has(stateFilter)) {
       where.push(`state = ?`);
       binds.push(stateFilter);
@@ -491,6 +697,19 @@ export async function onRequest(context) {
       return jsonRes({ ok: false, error: "Use POST /api/jobs/:jobId/verify to promote a backup to VERIFIED." }, 400);
     }
 
+    // Enforce the EXACT same state machine transition rules on D1 as in Python!
+    if (!isValidBackupTransition(existing.state, nextState)) {
+      return jsonRes(
+        {
+          ok: false,
+          error: `Invalid backup state transition: ${existing.state} -> ${nextState}`,
+          current_state: existing.state,
+          requested_state: nextState,
+        },
+        409
+      );
+    }
+
     const now = Date.now();
     const newSha = body.sha256 ? String(body.sha256).trim() : null;
     const newSize = Number(body.file_size || 0);
@@ -503,7 +722,8 @@ export async function onRequest(context) {
       invalidatedChunks = true;
     }
 
-    await env.DB.prepare(
+    const isFailureState = nextState === "FAILED_RETRYABLE" || nextState === "FAILED_PERMANENT";
+    const updRes = await env.DB.prepare(
       `UPDATE backup_jobs SET
          state = ?1,
          source_type = COALESCE(?2, source_type),
@@ -515,12 +735,12 @@ export async function onRequest(context) {
          sha256 = COALESCE(?8, sha256),
          full_msg_id = COALESCE(?9, full_msg_id),
          full_channel_id = COALESCE(?10, full_channel_id),
-         failure_stage = ?11,
-         failure_category = ?12,
-         failure_detail = ?13,
+         failure_stage = CASE WHEN ?17 = 1 THEN ?11 ELSE failure_stage END,
+         failure_category = CASE WHEN ?17 = 1 THEN ?12 ELSE failure_category END,
+         failure_detail = CASE WHEN ?17 = 1 THEN ?13 ELSE failure_detail END,
          retry_count = CASE WHEN ?14 >= 0 THEN ?14 ELSE retry_count END,
          updated_at = ?15
-       WHERE job_id = ?16`
+       WHERE job_id = ?16 AND state = ?18`
     ).bind(
       nextState,
       body.source_type ? String(body.source_type).slice(0, 32) : null,
@@ -537,10 +757,16 @@ export async function onRequest(context) {
       body.failure_detail ? sanitizeDiagText(body.failure_detail, 350) : null,
       body.retry_count !== undefined ? Number(body.retry_count) : -1,
       now,
-      jobId
+      jobId,
+      isFailureState ? 1 : 0,
+      existing.state
     ).run();
 
-    return jsonRes({ ok: true, job_id: jobId, state: nextState, invalidated_chunks: invalidatedChunks });
+    if (Number(updRes.meta?.changes || 0) === 0) {
+      return jsonRes({ ok: false, error: "Concurrent state transition conflict; reload job state." }, 409);
+    }
+
+    return jsonRes({ ok: true, job_id: jobId, prev_state: existing.state, state: nextState, invalidated_chunks: invalidatedChunks });
   }
 
   if (pathParts[0] === "jobs" && pathParts[1] && pathParts[2] === "chunk" && request.method === "POST") {
