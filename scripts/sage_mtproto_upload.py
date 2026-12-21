@@ -430,6 +430,7 @@ class AdaptiveFetcher:
         self.preferred_route = ""
         self.throttle_level = 0
         self.pause_until = 0.0
+        self.blocked_proxy_hosts: set[str] = set()
         self.cookies_by_domain: dict[str, dict[str, str]] = {}
         self.last_final_url: str = ""
 
@@ -467,7 +468,7 @@ class AdaptiveFetcher:
             msm_host = urlparse(self.msm_origin).netloc.lower()
             if msm_host and msm_host != target_host:
                 all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "proxy": ""})
-        if self.proxy_base:
+        if self.proxy_base and target_host not in self.blocked_proxy_hosts:
             proxy_entry = {"name": "authorized-proxy", "kind": "aio", "proxy": self.proxy_base}
             if not is_cf_target:
                 all_r.insert(0, proxy_entry)
@@ -629,18 +630,21 @@ class AdaptiveFetcher:
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
             elif is_seg_chunk:
-                seg_routes = [
-                    {"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""},
-                ]
-                # Authorized MSM Study Cloudflare Edge Chunk Bridge (POST /g/dl-proxy):
-                # Accepts X-MSM-Relay-Key, allows public manifest CDN hosts (e.g. f-cdn.*.de5.net), and returns X-MSM-Chunk-Ok: 1.
+                decoded_host = extract_target_host(decoded_seg_url)
+                seg_routes: list[dict] = []
+                # 1. Prioritize authorized MSM Study Cloudflare Edge Bridge (POST /g/dl-proxy):
+                #    - First with original signed URL (same contract as working player/downloader)
+                #    - Second with decoded CDN URL (bypasses flaky upstream if direct CDN allows CF Edge)
                 if self.msm_origin and self.relay_key:
-                    seg_routes.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "url_override": decoded_seg_url, "proxy": ""})
-                    if signed != decoded_seg_url:
-                        seg_routes.append({"name": "msm-edge-bridge-orig", "kind": "msm_dl_proxy", "url_override": signed, "proxy": ""})
+                    seg_routes.append({"name": "msm-edge-bridge-orig", "kind": "msm_dl_proxy", "url_override": signed, "proxy": ""})
+                    if decoded_seg_url != signed:
+                        seg_routes.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "url_override": decoded_seg_url, "proxy": ""})
+                # 2. Direct CDN / origin fallback
+                seg_routes.append({"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""})
                 if signed != decoded_seg_url:
                     seg_routes.append({"name": "seg-origin", "kind": "aio", "url_override": signed, "proxy": ""})
-                if self.proxy_base:
+                # 3. External PROXY_BASE only if this host hasn't already returned 403 Host Not Allowed
+                if self.proxy_base and decoded_host not in self.blocked_proxy_hosts:
                     seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
                 if self.preferred_route:
                     pref = [x for x in seg_routes if x["name"] == self.preferred_route]
@@ -653,12 +657,16 @@ class AdaptiveFetcher:
 
             any_retryable = False
             best_wait = 0.0
+            route_diags: list[str] = []
+            primary_diag: ErrorDiagnostic | None = None
 
             for r in route_list:
                 req_id = new_request_id("fch")
                 eff_url = r.get("url_override") or signed
+                eff_host = extract_target_host(eff_url)
                 eff_msm_flag = is_msm_relay_path or bool(r.get("send_relay_key"))
                 eff_relay_flag = is_relay_target or bool(r.get("send_relay_key"))
+                is_ext_proxy_route = bool(r.get("proxy"))
                 provider = f"{r['name']}:{safe_host(eff_url)}"
                 try:
                     status, body, headers = await self._exec_one(
@@ -680,20 +688,40 @@ class AdaptiveFetcher:
                         except Exception:
                             body_json = None
 
+                    raw_body_str = str(body or "")
+                    short_msg = redact_secrets(
+                        str((body_json or {}).get("error") or (body_json or {}).get("message") or raw_body_str).replace("\n", " ").strip(),
+                        90,
+                    )
+                    route_diags.append(f"{r['name']}:{status}[{short_msg}]" if short_msg else f"{r['name']}:{status}")
+
+                    # Cache proxy host-allowlist denials so we skip seg-proxy on all remaining segments
+                    if is_ext_proxy_route and status == 403 and any(k in raw_body_str.lower() for k in ("host not allowed", "host not permitted")):
+                        if eff_host:
+                            self.blocked_proxy_hosts.add(eff_host)
+
                     diag = classify_http_error(
                         stage=stage,
                         provider=provider,
                         status=status,
                         retry_count=attempt,
                         headers=headers,
-                        body_text=str(body or ""),
+                        body_text=raw_body_str,
                         body_json=body_json,
                         sig_expired=sig_expired,
                         request_id=req_id,
                     )
                     last_diag = diag
+                    # Keep the first non-proxy diagnostic so a final proxy "Host Not Allowed" never masks /g/dl-proxy errors!
+                    if not is_ext_proxy_route and primary_diag is None:
+                        primary_diag = diag
+                    elif not is_ext_proxy_route and status in (500, 502, 503, 504, 429):
+                        primary_diag = diag
+
                     if diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.MISSING_AUTH_KEY):
-                        raise PipelineError(diag)
+                        # Only fast-fail on MissingKey / expired if no alternate route remains or if this is not a segment fallback
+                        if r["name"] == "msm-relay" or not is_seg_chunk:
+                            raise PipelineError(diag)
                     if diag.retryable:
                         any_retryable = True
                         best_wait = max(best_wait, diag.retry_delay_sec)
@@ -705,7 +733,10 @@ class AdaptiveFetcher:
                     if status in (400, 404, 410) and is_relay_target:
                         break
                 except PipelineError as pe:
+                    route_diags.append(f"{r['name']}:{pe.diag.http_status or '-'}[{pe.diag.category.value}]")
                     last_diag = pe.diag
+                    if not is_ext_proxy_route and primary_diag is None:
+                        primary_diag = pe.diag
                     if pe.diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.MISSING_AUTH_KEY):
                         raise
                     if pe.diag.retryable:
@@ -714,11 +745,31 @@ class AdaptiveFetcher:
                     continue
                 except Exception as exc:
                     diag = classify_exception(stage=stage, provider=provider, exc=exc, retry_count=attempt, request_id=req_id)
+                    route_diags.append(f"{r['name']}:ERR[{type(exc).__name__}]")
                     last_diag = diag
+                    if not is_ext_proxy_route and primary_diag is None:
+                        primary_diag = diag
                     if diag.retryable:
                         any_retryable = True
                         best_wait = max(best_wait, diag.retry_delay_sec)
                     continue
+
+            if primary_diag is not None:
+                last_diag = primary_diag
+            if last_diag is not None and route_diags:
+                summary = " | ".join(route_diags)
+                last_diag = ErrorDiagnostic(
+                    stage=last_diag.stage,
+                    provider=last_diag.provider,
+                    http_status=last_diag.http_status,
+                    category=last_diag.category,
+                    retry_count=last_diag.retry_count,
+                    retryable=last_diag.retryable,
+                    retry_delay_sec=last_diag.retry_delay_sec,
+                    request_id=last_diag.request_id,
+                    message=f"All routes failed: {summary}" if len(route_diags) > 1 else last_diag.message,
+                    recommendation=last_diag.recommendation,
+                )
 
             if not any_retryable or attempt >= retries - 1:
                 break
@@ -1166,6 +1217,12 @@ async def download_hls_to_mp4(
                 if fresh_sig:
                     fetcher.set_sig(fresh_sig, fresh_host or fetcher.sig_host)
                 if len(fresh_segs) == total:
+                    if not fresh_sig and not any(
+                        fs["url"] != segs[fs["idx"]]["url"] and fs["url"] != seg_url_overrides.get(fs["idx"])
+                        for fs in fresh_segs
+                    ):
+                        log("  [Auto-Heal] Refreshed playlist returned identical segment URLs — skipping redundant retry loop.")
+                        return False
                     for fs in fresh_segs:
                         seg_url_overrides[fs["idx"]] = fs["url"]
                 elif fresh_sig:
