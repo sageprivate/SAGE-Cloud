@@ -364,8 +364,9 @@ def decode_fetch_seg_url(raw_url: str) -> tuple[str, str]:
         seg_b64 = str(seg_vals[0] or "").strip()
         if len(seg_b64) < 16:
             return "", ""
-        pad = "=" * ((4 - len(seg_b64) % 4) % 4)
-        decoded = base64.urlsafe_b64decode(seg_b64 + pad).decode("utf-8", errors="strict").strip()
+        raw_b64 = seg_b64.rstrip("=")
+        pad = "=" * ((4 - len(raw_b64) % 4) % 4)
+        decoded = base64.urlsafe_b64decode(raw_b64 + pad).decode("utf-8", errors="strict").strip()
         if decoded.startswith("https://"):
             return seg_b64, decoded
     except Exception:
@@ -433,6 +434,7 @@ class AdaptiveFetcher:
         self.blocked_proxy_hosts: set[str] = set()
         self.cookies_by_domain: dict[str, dict[str, str]] = {}
         self.last_final_url: str = ""
+        self.last_dl_route: str = ""
 
     def set_sig(self, new_sig: dict, host: str = ""):
         self.sig = dict(new_sig or {})
@@ -470,7 +472,10 @@ class AdaptiveFetcher:
                 all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "proxy": ""})
         if self.proxy_base and target_host not in self.blocked_proxy_hosts:
             proxy_entry = {"name": "authorized-proxy", "kind": "aio", "proxy": self.proxy_base}
-            if not is_cf_target:
+            if not is_cf_target and len(all_r) > 1 and all_r[1]["kind"] == "msm_dl_proxy":
+                # Keep direct first, then authorized MSM Edge Bridge, then external proxy
+                all_r.append(proxy_entry)
+            elif not is_cf_target and not (self.msm_origin and self.relay_key):
                 all_r.insert(0, proxy_entry)
             else:
                 all_r.append(proxy_entry)
@@ -544,12 +549,14 @@ class AdaptiveFetcher:
                 bridge_url,
                 headers=headers,
                 json=payload,
-                timeout=_make_timeout(max(timeout_sec, 45)),
+                timeout=_make_timeout(max(timeout_sec, 65), sock_connect=15, sock_read=55),
             ) as res:
                 status = int(res.status)
+                dl_route = str(res.headers.get("X-MSM-Dl-Route") or "").strip() if hasattr(res.headers, "get") else ""
                 if status in (200, 206):
                     if res.headers.get("X-MSM-Chunk-Ok") != "1":
                         return 403, '{"error":"Rejected unverified response from /g/dl-proxy (missing X-MSM-Chunk-Ok)"}', res.headers
+                    self.last_dl_route = dl_route
                     self._capture_response_auth(res, signed)
                     raw = await res.read()
                     ok_len, len_err = validate_response_completeness(raw, res.headers, status)
@@ -576,11 +583,12 @@ class AdaptiveFetcher:
         if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
 
+        self.last_dl_route = ""
         async with self.session.get(
             req_url,
             headers=headers,
             allow_redirects=True,
-            timeout=_make_timeout(max(timeout_sec, 45) if use_proxy else timeout_sec),
+            timeout=_make_timeout(max(timeout_sec, 45) if use_proxy else timeout_sec, sock_connect=15, sock_read=max(timeout_sec, 45)),
         ) as res:
             status = int(res.status)
             if status in (200, 206):
@@ -620,7 +628,8 @@ class AdaptiveFetcher:
         is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host and not is_seg_chunk)))
         is_cf_target = "cloudfront.net" in target_host
 
-        for attempt in range(retries):
+        eff_retries = min(retries, 2) if (is_seg_chunk and self.msm_origin and self.relay_key) else retries
+        for attempt in range(eff_retries):
             await self._wait_cooldown()
             if self.throttle_level >= 2:
                 await asyncio.sleep(0.25)
@@ -675,7 +684,8 @@ class AdaptiveFetcher:
                     if status in (200, 206):
                         if not is_relay_target and self.preferred_route != r["name"]:
                             self.preferred_route = r["name"]
-                            log(f"  [Route Locked] Active route: {r['name']}")
+                            via_note = f" (via={self.last_dl_route})" if (r["kind"] == "msm_dl_proxy" and self.last_dl_route) else ""
+                            log(f"  [Route Locked] Active route: {r['name']}{via_note}")
                         return body
 
                     eff_sig = extract_cf_sig(eff_url) or (self.sig if (not self.sig_host or target_host == self.sig_host) else {})
@@ -771,7 +781,7 @@ class AdaptiveFetcher:
                     recommendation=last_diag.recommendation,
                 )
 
-            if not any_retryable or attempt >= retries - 1:
+            if not any_retryable or attempt >= eff_retries - 1:
                 break
 
             wait_s = best_wait if best_wait > 0 else compute_backoff_delay(attempt, 1.0, 20.0)
@@ -1177,18 +1187,21 @@ async def download_hls_to_mp4(
         async with refresh_lock:
             now_r = time.time()
             if state["refresh_count"] > 0 and (now_r - state["last_refresh_at"]) < 12.0:
-                return bool(seg_url_overrides or fetcher.sig)
+                return bool(seg_url_overrides)
             if state["refresh_count"] >= 3:
                 return False
             state["refresh_count"] += 1
             state["last_refresh_at"] = now_r
-            log(f"  [Auto-Heal #{state['refresh_count']}] Expired URL/403 detected — refreshing playlist via authorized /g/relay-fetch?nocache=1...")
+            reason_summary = redact_secrets(str(reason_err), 220)
+            log(f"  [Auto-Heal #{state['refresh_count']}] Triggered by: {reason_summary}")
+            log("  [Auto-Heal] Refreshing playlist via authorized /g/relay-fetch?nocache=1...")
+            old_sig, old_host = dict(fetcher.sig), fetcher.sig_host
             try:
-                old_sig = fetcher.sig
                 fetcher.sig = {}
-                fresh_txt = await fetcher.fetch(fresh_pl_url, as_text=True, retries=3, timeout_sec=45, stage="hls_refresh")
+                fetcher.sig_host = ""
+                fresh_txt = await fetcher.fetch(fresh_pl_url, as_text=True, retries=2, timeout_sec=45, stage="hls_refresh")
                 if not fresh_txt or not fresh_txt.lstrip().startswith("#EXTM3U"):
-                    fetcher.sig = old_sig
+                    fetcher.set_sig(old_sig, old_host)
                     return False
                 fresh_sig = {}
                 fresh_base = fetcher.last_final_url or fresh_pl_url
@@ -1217,11 +1230,13 @@ async def download_hls_to_mp4(
                 if fresh_sig:
                     fetcher.set_sig(fresh_sig, fresh_host or fetcher.sig_host)
                 if len(fresh_segs) == total:
-                    if not fresh_sig and not any(
+                    urls_unchanged = not any(
                         fs["url"] != segs[fs["idx"]]["url"] and fs["url"] != seg_url_overrides.get(fs["idx"])
                         for fs in fresh_segs
-                    ):
-                        log("  [Auto-Heal] Refreshed playlist returned identical segment URLs — skipping redundant retry loop.")
+                    )
+                    if urls_unchanged and (not fresh_sig or fresh_sig == old_sig):
+                        fetcher.set_sig(old_sig, old_host)
+                        log("  [Auto-Heal] Refreshed playlist returned identical segment URLs/signature — stopping redundant refresh loop.")
                         return False
                     for fs in fresh_segs:
                         seg_url_overrides[fs["idx"]] = fs["url"]
@@ -1229,6 +1244,7 @@ async def download_hls_to_mp4(
                     for s_item in segs:
                         seg_url_overrides[s_item["idx"]] = replace_cf_sig(s_item["url"], fresh_sig, start_unix, allowed_host=fetcher.sig_host)
                 else:
+                    fetcher.set_sig(old_sig, old_host)
                     return False
                 if fresh_sig:
                     async with key_lock:
@@ -1238,6 +1254,7 @@ async def download_hls_to_mp4(
                 log(f"  [Auto-Heal] Refreshed {len(seg_url_overrides)} segment URLs — resuming from completed segments.")
                 return True
             except Exception as re_err:
+                fetcher.set_sig(old_sig, old_host)
                 log(f"  [Auto-Heal] Playlist refresh failed: {re_err}")
                 return False
 
@@ -2921,6 +2938,13 @@ async def run_upload_job(
 
         await tracker.transition(BackupState.DOWNLOADING)
         msm_origin_env = (cfg.get("msm_origin") or "").strip().rstrip("/")
+        if not msm_origin_env:
+            for cand_u in (source_url, msm_callback):
+                if cand_u and ("/g/relay-fetch" in cand_u.lower() or "/g/marya-save" in cand_u.lower()):
+                    pc = urlparse(cand_u)
+                    if pc.scheme in ("http", "https") and pc.netloc:
+                        msm_origin_env = f"{pc.scheme}://{pc.netloc}"
+                        break
         source_url = build_authorized_relay_url(
             source_url,
             msm_origin=msm_origin_env,
@@ -3327,7 +3351,15 @@ async def main():
         "explicit_retry": os.environ.get("EXPLICIT_RETRY", "false"),
         "force_reupload": os.environ.get("FORCE_REUPLOAD", "false"),
     }
-    res = await run_upload_job(cfg)
+    try:
+        res = await run_upload_job(cfg)
+    except Exception as exc:
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            diag_line = exc.diag.format_line() if isinstance(exc, PipelineError) else redact_secrets(f"{type(exc).__name__}: {exc}", 320)
+            with open(summary_path, "a", encoding="utf-8") as sf:
+                sf.write(f"## S.A.G.E Cloud Backup Failed\n- **Title:** {cfg.get('title', '')}\n- **Error:** `{diag_line}`\n")
+        raise
     summary = [
         f"## S.A.G.E Cloud Backup Complete (`{res.get('state')}` · `{res.get('elapsed', 0)}s`)",
         res.get("report_md", ""),

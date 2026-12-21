@@ -116,29 +116,50 @@ async def scan_single_batch(
     return None
 
 
-async def fetch_resumable_jobs(http: Any, sage_url: str, sage_key: str) -> dict[str, dict]:
+async def fetch_job_planner_state(http: Any, sage_url: str, sage_key: str) -> tuple[dict[str, dict], set[str]]:
+    """Fetch genuinely resumable jobs AND terminal FAILED_PERMANENT keys (to avoid cron starving healthy classes)."""
     if not (sage_url and sage_key):
-        return {}
+        return {}, set()
+    resumable: dict[str, dict] = {}
+    perm_failed: set[str] = set()
     try:
         async with http.get(
-            f"{sage_url}/api/jobs?resumable=1&limit=40",
+            f"{sage_url}/api/jobs?resumable=1&limit=60",
             headers={"X-Sage-Key": sage_key},
             timeout=_timeout(15),
         ) as resp:
-            if resp.status != 200:
-                return {}
-            data = await resp.json(content_type=None)
-            out: dict[str, dict] = {}
-            for j in (data.get("jobs") or []):
-                st = str(j.get("state") or "").strip().upper()
-                if st in ("FAILED_PERMANENT", "VERIFIED"):
-                    continue
-                ek = str(j.get("ext_key") or "").strip()
-                if ek and ek not in out:
-                    out[ek] = j
-            return out
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                for j in (data.get("jobs") or []):
+                    st = str(j.get("state") or "").strip().upper()
+                    if st in ("FAILED_PERMANENT", "VERIFIED"):
+                        continue
+                    ek = str(j.get("ext_key") or "").strip()
+                    if ek and ek not in resumable:
+                        resumable[ek] = j
     except Exception:
-        return {}
+        pass
+    try:
+        async with http.get(
+            f"{sage_url}/api/jobs?state=FAILED_PERMANENT&limit=100",
+            headers={"X-Sage-Key": sage_key},
+            timeout=_timeout(15),
+        ) as resp:
+            if resp.status == 200:
+                data = await resp.json(content_type=None)
+                for j in (data.get("jobs") or []):
+                    ek = str(j.get("ext_key") or "").strip()
+                    # Only skip lectures whose latest state is terminal FAILED_PERMANENT (not currently resumable/retried)
+                    if ek and ek not in resumable:
+                        perm_failed.add(ek)
+    except Exception:
+        pass
+    return resumable, perm_failed
+
+
+async def fetch_resumable_jobs(http: Any, sage_url: str, sage_key: str) -> dict[str, dict]:
+    resumable, _ = await fetch_job_planner_state(http, sage_url, sage_key)
+    return resumable
 
 
 def interleave_round_robin(queues: list[list[dict]], cap: int, priority_ext_keys: set[str] | None = None) -> list[dict]:
@@ -217,8 +238,13 @@ def _write_gh_output(name: str, value: str):
     out_path = os.environ.get("GITHUB_OUTPUT")
     if not out_path:
         return
+    val = str(value)
     with open(out_path, "a", encoding="utf-8") as fh:
-        fh.write(f"{name}={value}\n")
+        if "\n" in val or "\r" in val or len(val) > 200:
+            delim = f"__SAGE_EOF_{int(time.time() * 1000)}__"
+            fh.write(f"{name}<<{delim}\n{val}\n{delim}\n")
+        else:
+            fh.write(f"{name}={val}\n")
 
 
 async def run_single_item(item: dict, env_cfg: dict) -> dict:
@@ -227,7 +253,14 @@ async def run_single_item(item: dict, env_cfg: dict) -> dict:
     connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as http:
         cfg = _build_job_cfg(item, env_cfg=env_cfg, default_proxy=env_cfg["proxy_base"])
-        res = await run_upload_job(cfg, http=http)
+        try:
+            res = await run_upload_job(cfg, http=http)
+        except Exception as exc:
+            summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary_path:
+                with open(summary_path, "a", encoding="utf-8") as sf:
+                    sf.write(f"### Lecture Backup Failed: {cfg['title']}\n- **Error:** `{redact_secrets(exc, 300)}`\n\n")
+            raise
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary_path and res.get("report_md"):
             with open(summary_path, "a", encoding="utf-8") as sf:
@@ -279,9 +312,11 @@ async def main():
 
     connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as http:
-        resumable_map = await fetch_resumable_jobs(http, env_cfg["sage_url"], env_cfg["sage_key"])
+        resumable_map, perm_failed_keys = await fetch_job_planner_state(http, env_cfg["sage_url"], env_cfg["sage_key"])
         if resumable_map:
             log(f"[Resume Planner] Found {len(resumable_map)} incomplete D1 backup job(s) eligible for resume.")
+        if perm_failed_keys:
+            log(f"[Planner] Excluding {len(perm_failed_keys)} terminal FAILED_PERMANENT lecture(s) from automatic cron (explicit retry still works from Admin/Dispatch).")
 
         live_locked = []
         already_backed = 0
@@ -310,7 +345,13 @@ async def main():
                 proxy_base = (scan.get("proxyBase") or "").strip()
             b_live = scan.get("liveLocked") or []
             b_backed = int(scan.get("alreadyBackedUp") or 0)
-            b_pend = scan.get("pending") or []
+            raw_pend = scan.get("pending") or []
+            b_pend = []
+            for p_item in raw_pend:
+                pk = f"{p_item.get('batchId') or ''}:{p_item.get('videoId') or ''}"
+                if pk in perm_failed_keys:
+                    continue
+                b_pend.append(p_item)
             already_backed += b_backed
             live_locked.extend(b_live)
             per_batch_pending.append(b_pend)
@@ -327,7 +368,7 @@ async def main():
             rj = resumable_map.get(ek)
             slim = {
                 "slot": idx_i + 1,
-                "title": (item.get("title") or "Recorded Lecture")[:110],
+                "title": re.sub(r"[\r\n]+", " ", str(item.get("title") or "Recorded Lecture")).strip()[:110],
                 "batchId": str(item.get("batchId") or "").strip(),
                 "subjectId": str(item.get("subjectId") or "").strip(),
                 "videoId": str(item.get("videoId") or "").strip(),
@@ -357,7 +398,7 @@ async def main():
                     sf.write(
                         f"## S.A.G.E Auto-Archiver Scan Plan\n"
                         f"- Batches OK: `{scanned_ok}/{len(batch_ids)}` | Live DVR-Locked: `{len(live_locked)}` | "
-                        f"Already Backed Up: `{already_backed}` | Planned Independent Matrix Jobs: `{len(planned_items)}`\n"
+                        f"Already Backed Up: `{already_backed}` | Terminal Skipped: `{len(perm_failed_keys)}` | Planned Independent Matrix Jobs: `{len(planned_items)}`\n"
                     )
             return
 

@@ -294,8 +294,10 @@ def validate_response_completeness(
     if actual <= 0:
         return False, "Empty response body (0 bytes)"
 
+    ce_raw = str((headers.get("Content-Encoding") if hasattr(headers, "get") else "") or "").strip().lower()
+    is_compressed = bool(ce_raw and ce_raw != "identity")
     cl_raw = headers.get("Content-Length") if hasattr(headers, "get") else None
-    if cl_raw is not None and str(cl_raw).strip().isdigit():
+    if not is_compressed and cl_raw is not None and str(cl_raw).strip().isdigit():
         expected_cl = int(str(cl_raw).strip())
         if expected_cl > 0 and actual != expected_cl:
             return False, f"Incomplete response body: received {actual} bytes != Content-Length {expected_cl}"
