@@ -116,8 +116,14 @@ async def scan_single_batch(
     return None
 
 
-async def fetch_job_planner_state(http: Any, sage_url: str, sage_key: str) -> tuple[dict[str, dict], set[str]]:
-    """Fetch genuinely resumable jobs AND terminal FAILED_PERMANENT keys (to avoid cron starving healthy classes)."""
+async def fetch_job_planner_state(
+    http: Any,
+    sage_url: str,
+    sage_key: str,
+    *,
+    unblocked_out: set[str] | None = None,
+) -> tuple[dict[str, dict], set[str]]:
+    """Fetch genuinely resumable jobs AND terminal FAILED_PERMANENT keys (populating optional unblocked_out for false-permanent retries)."""
     if not (sage_url and sage_key):
         return {}, set()
     resumable: dict[str, dict] = {}
@@ -150,8 +156,14 @@ async def fetch_job_planner_state(http: Any, sage_url: str, sage_key: str) -> tu
                 for j in (data.get("jobs") or []):
                     ek = str(j.get("ext_key") or "").strip()
                     detail_low = str(j.get("failure_detail") or j.get("last_error") or "").lower()
-                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older /g/relay-fetch HTTP 400 proxy bug
-                    if "upstream /api/fetch" in detail_low or "temporarily unavailable" in detail_low:
+                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older /g/relay-fetch HTTP 400 or /g/dl-proxy 403 bug
+                    if (
+                        "upstream /api/fetch" in detail_low
+                        or "temporarily unavailable" in detail_low
+                        or "direct-clean:403" in detail_low
+                    ):
+                        if ek and ek not in resumable and unblocked_out is not None:
+                            unblocked_out.add(ek)
                         continue
                     # Only skip lectures whose latest state is genuine terminal FAILED_PERMANENT (not currently resumable/retried)
                     if ek and ek not in resumable:
@@ -233,7 +245,7 @@ def _build_job_cfg(item: dict, *, env_cfg: dict, default_proxy: str = "") -> dic
         "start_ts": str(item.get("startTimeUnix") or "").strip(),
         "existing_stream_url": str(item.get("existingStreamUrl") or "").strip(),
         "job_id": str(item.get("resumeJobId") or "").strip(),
-        "force_reupload": "true" if item_mode == "full_only" else "false",
+        "force_reupload": "true" if (item_mode == "full_only" or bool(item.get("forceReupload"))) else "false",
         "msm_callback_url": f"{env_cfg['msm_origin']}/g/marya-save",
     }
 
@@ -316,7 +328,10 @@ async def main():
 
     connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as http:
-        resumable_map, perm_failed_keys = await fetch_job_planner_state(http, env_cfg["sage_url"], env_cfg["sage_key"])
+        unblocked_force_keys: set[str] = set()
+        resumable_map, perm_failed_keys = await fetch_job_planner_state(http, env_cfg["sage_url"], env_cfg["sage_key"], unblocked_out=unblocked_force_keys)
+        if unblocked_force_keys:
+            log(f"[Auto-Unblock] Allowing fresh retry for {len(unblocked_force_keys)} previously blocked lecture(s) (old relay-fetch/dl-proxy error).")
         if resumable_map:
             log(f"[Resume Planner] Found {len(resumable_map)} incomplete D1 backup job(s) eligible for resume.")
         if perm_failed_keys:
@@ -393,6 +408,7 @@ async def main():
                 "existingStreamUrl": str(item.get("existingStreamUrl") or "").strip(),
                 "proxyBase": item.get("proxyBase") or proxy_base,
                 "resumeJobId": str(rj.get("job_id") or "") if rj else "",
+                "forceReupload": ek in unblocked_force_keys,
             }
             planned_items.append(slim)
 

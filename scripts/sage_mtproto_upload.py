@@ -591,7 +591,7 @@ class AdaptiveFetcher:
                 bridge_url,
                 headers=headers,
                 json=payload,
-                timeout=_make_timeout(max(timeout_sec, 65), sock_connect=15, sock_read=55),
+                timeout=_make_timeout(max(timeout_sec, 95), sock_connect=15, sock_read=85),
             ) as res:
                 status = int(res.status)
                 dl_route = str(res.headers.get("X-MSM-Dl-Route") or "").strip() if hasattr(res.headers, "get") else ""
@@ -1217,7 +1217,7 @@ async def download_hls_to_mp4(
 
     is_big_chunk_mode = total <= 220 or is_dynamic_fetch_url
     active_workers = min(4 if is_big_chunk_mode else HLS_BASE_WORKERS, total)
-    seg_timeout_sec = 65 if is_big_chunk_mode else 30
+    seg_timeout_sec = 90 if is_big_chunk_mode else 35
     log_step = 15 if total <= 220 else 200
     log(
         f"[Step 2/4] Downloading ALL {total} mandatory segments (~{round(parsed['total_dur'] / 60)} min) "
@@ -1488,7 +1488,10 @@ async def download_hls_to_mp4(
                     seg_files.append(p)
                     cf.write(f"file '{p}'\n")
             cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_list, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
-            subprocess.run(cmd, check=True)
+            r_cat = subprocess.run(cmd, capture_output=True, text=True)
+            if r_cat.returncode != 0:
+                cmd_fb = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-f", "concat", "-safe", "0", "-i", concat_list, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
+                subprocess.run(cmd_fb, check=True)
             for p in seg_files:
                 try:
                     os.remove(p)
