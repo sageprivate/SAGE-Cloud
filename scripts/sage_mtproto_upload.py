@@ -629,10 +629,17 @@ class AdaptiveFetcher:
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
             elif is_seg_chunk:
-                seg_routes = [{"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""}]
+                seg_routes = [
+                    {"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""},
+                ]
+                # Authorized MSM Study Cloudflare Edge Chunk Bridge (POST /g/dl-proxy):
+                # Accepts X-MSM-Relay-Key, allows public manifest CDN hosts (e.g. f-cdn.*.de5.net), and returns X-MSM-Chunk-Ok: 1.
                 if self.msm_origin and self.relay_key:
-                    own_seg_url = f"{self.msm_origin}/g/relay-fetch?seg={seg_b64}"
-                    seg_routes.append({"name": "msm-seg-relay", "kind": "aio", "url_override": own_seg_url, "send_relay_key": True, "proxy": ""})
+                    seg_routes.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "url_override": decoded_seg_url, "proxy": ""})
+                    if signed != decoded_seg_url:
+                        seg_routes.append({"name": "msm-edge-bridge-orig", "kind": "msm_dl_proxy", "url_override": signed, "proxy": ""})
+                if signed != decoded_seg_url:
+                    seg_routes.append({"name": "seg-origin", "kind": "aio", "url_override": signed, "proxy": ""})
                 if self.proxy_base:
                     seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
                 if self.preferred_route:
