@@ -149,7 +149,11 @@ async def fetch_job_planner_state(http: Any, sage_url: str, sage_key: str) -> tu
                 data = await resp.json(content_type=None)
                 for j in (data.get("jobs") or []):
                     ek = str(j.get("ext_key") or "").strip()
-                    # Only skip lectures whose latest state is terminal FAILED_PERMANENT (not currently resumable/retried)
+                    detail_low = str(j.get("failure_detail") or j.get("last_error") or "").lower()
+                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older /g/relay-fetch HTTP 400 proxy bug
+                    if "upstream /api/fetch" in detail_low or "temporarily unavailable" in detail_low:
+                        continue
+                    # Only skip lectures whose latest state is genuine terminal FAILED_PERMANENT (not currently resumable/retried)
                     if ek and ek not in resumable:
                         perm_failed.add(ek)
     except Exception:
@@ -326,16 +330,21 @@ async def main():
         scanned_ok = 0
 
         per_batch_scan_cap = max(6, env_cfg["max_per_run"])
-        for b_idx, b_id in enumerate(batch_ids, 1):
-            scan = await scan_single_batch(
-                http,
-                env_cfg["msm_origin"],
-                env_cfg["msm_relay_key"],
-                b_id,
-                per_batch_scan_cap,
-                b_idx,
-                len(batch_ids),
-            )
+        scan_results = await asyncio.gather(
+            *[
+                scan_single_batch(
+                    http,
+                    env_cfg["msm_origin"],
+                    env_cfg["msm_relay_key"],
+                    b_id,
+                    per_batch_scan_cap,
+                    b_idx,
+                    len(batch_ids),
+                )
+                for b_idx, b_id in enumerate(batch_ids, 1)
+            ]
+        )
+        for b_idx, scan in enumerate(scan_results, 1):
             if not scan:
                 per_batch_pending.append([])
                 per_batch_stats.append({"idx": b_idx, "ok": False, "live": 0, "backed": 0, "pending": 0})
@@ -344,6 +353,8 @@ async def main():
             if not proxy_base:
                 proxy_base = (scan.get("proxyBase") or "").strip()
             b_live = scan.get("liveLocked") or []
+            for lv in b_live:
+                log(f"    [Live DVR Locked ✓] {lv.get('title') or lv.get('videoId')}")
             b_backed = int(scan.get("alreadyBackedUp") or 0)
             raw_pend = scan.get("pending") or []
             b_pend = []
@@ -352,6 +363,8 @@ async def main():
                 if pk in perm_failed_keys:
                     continue
                 b_pend.append(p_item)
+            # Prioritize direct CloudFront / Live-DVR URLs first before expiring token window closes!
+            b_pend.sort(key=lambda x: 0 if ("cloudfront.net" in str(x.get("streamUrl") or "").lower() or x.get("isDirectCloudfront")) else 1)
             already_backed += b_backed
             live_locked.extend(b_live)
             per_batch_pending.append(b_pend)

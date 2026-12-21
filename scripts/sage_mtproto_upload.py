@@ -61,6 +61,13 @@ try:
 except ImportError:
     aiohttp = None  # type: ignore
 
+try:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    HAS_CURL_CFFI = True
+except Exception:
+    CurlAsyncSession = None  # type: ignore
+    HAS_CURL_CFFI = False
+
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 try:
@@ -88,7 +95,8 @@ BOT_CHUNK_CONCURRENCY = 3
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024
 DIRECT_RANGE_WORKERS = 4
 HLS_BASE_WORKERS = 8
-SAGE_USER_AGENT = "SAGE-Cloud-Backup/5.0"
+SAGE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+TLS_PROFILES = ("chrome124", "chrome120", "chrome")
 
 
 def _make_timeout(total: float, sock_connect: float | None = None, sock_read: float | None = None):
@@ -435,6 +443,25 @@ class AdaptiveFetcher:
         self.cookies_by_domain: dict[str, dict[str, str]] = {}
         self.last_final_url: str = ""
         self.last_dl_route: str = ""
+        self._curl_sessions: dict[str, Any] = {}
+
+    def _can_use_curl(self) -> bool:
+        return bool(HAS_CURL_CFFI and CurlAsyncSession is not None and aiohttp is not None and isinstance(self.session, aiohttp.ClientSession))
+
+    def _get_curl_session(self, profile: str):
+        if not self._can_use_curl():
+            return None
+        sess = self._curl_sessions.get(profile)
+        if sess is None:
+            try:
+                sess = CurlAsyncSession(impersonate=profile, max_clients=24)
+            except Exception:
+                try:
+                    sess = CurlAsyncSession(impersonate="chrome", max_clients=24)
+                except Exception:
+                    return None
+            self._curl_sessions[profile] = sess
+        return sess
 
     def set_sig(self, new_sig: dict, host: str = ""):
         self.sig = dict(new_sig or {})
@@ -462,20 +489,35 @@ class AdaptiveFetcher:
         return ("CloudFront-Key-Pair-Id=" in hdr) and ("CloudFront-Signature=" in hdr)
 
     async def close(self):
-        return None
+        for sess in list(self._curl_sessions.values()):
+            try:
+                await sess.close()
+            except Exception:
+                pass
+        self._curl_sessions.clear()
 
     def _routes_for_target(self, target_host: str, is_cf_target: bool) -> list[dict]:
-        all_r: list[dict] = [{"name": "direct", "kind": "aio", "proxy": ""}]
+        all_r: list[dict] = []
+        if self._can_use_curl():
+            if is_cf_target:
+                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
+                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
+            else:
+                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
+                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
+        if is_cf_target:
+            all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
+        all_r.append({"name": "direct", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
+
         if self.msm_origin and self.relay_key:
             msm_host = urlparse(self.msm_origin).netloc.lower()
             if msm_host and msm_host != target_host:
-                all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "proxy": ""})
+                all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
+
         if self.proxy_base and target_host not in self.blocked_proxy_hosts:
-            proxy_entry = {"name": "authorized-proxy", "kind": "aio", "proxy": self.proxy_base}
-            if not is_cf_target and len(all_r) > 1 and all_r[1]["kind"] == "msm_dl_proxy":
-                # Keep direct first, then authorized MSM Edge Bridge, then external proxy
-                all_r.append(proxy_entry)
-            elif not is_cf_target and not (self.msm_origin and self.relay_key):
+            proxy_entry = {"name": "authorized-proxy", "kind": "aio", "referer": "", "origin": "", "proxy": self.proxy_base}
+            has_edge_bridge = any(x["kind"] == "msm_dl_proxy" for x in all_r)
+            if not is_cf_target and not has_edge_bridge:
                 all_r.insert(0, proxy_entry)
             else:
                 all_r.append(proxy_entry)
@@ -570,6 +612,48 @@ class AdaptiveFetcher:
                     return status, (raw.decode("utf-8", errors="replace") if as_text else raw), res.headers
                 return status, (await res.text())[:240], res.headers
 
+        if kind == "curl":
+            profile = TLS_PROFILES[int(time.time()) % len(TLS_PROFILES)]
+            csess = self._get_curl_session(profile)
+            if csess is not None:
+                c_headers = {
+                    "Accept": "*/*",
+                    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+                }
+                if cookie_hdr:
+                    c_headers["Cookie"] = cookie_hdr
+                if r.get("sec_fetch", True):
+                    c_headers["Sec-Fetch-Dest"] = "empty"
+                    c_headers["Sec-Fetch-Mode"] = "cors"
+                    c_headers["Sec-Fetch-Site"] = "cross-site"
+                if r.get("referer"):
+                    c_headers["Referer"] = r["referer"]
+                if r.get("origin"):
+                    c_headers["Origin"] = r["origin"]
+                self.last_dl_route = ""
+                c_resp = await csess.get(
+                    signed,
+                    headers=c_headers,
+                    allow_redirects=True,
+                    timeout=timeout_sec,
+                )
+                status = int(c_resp.status_code)
+                c_hdrs = getattr(c_resp, "headers", {}) or {}
+                if status in (200, 206):
+                    self._capture_response_auth(c_resp, signed)
+                    raw = bytes(c_resp.content)
+                    ok_len, len_err = validate_response_completeness(raw, c_hdrs, status)
+                    if not ok_len:
+                        raise PipelineError(ErrorDiagnostic(
+                            stage="http_fetch", provider=target_host, http_status=status,
+                            category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                            retry_delay_sec=1.5, request_id=new_request_id("seg"), message=len_err,
+                            recommendation="Re-fetch truncated segment."
+                        ))
+                    return status, (raw.decode("utf-8", errors="replace") if as_text else raw), c_hdrs
+                err_txt = (c_resp.text[:240] if getattr(c_resp, "text", None) else "")
+                return status, err_txt, c_hdrs
+
         use_proxy = bool(r["proxy"]) and not is_relay_target
         req_url = (
             f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
@@ -582,6 +666,11 @@ class AdaptiveFetcher:
             headers["Cookie"] = cookie_hdr
         if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
+        else:
+            if r.get("referer"):
+                headers["Referer"] = r["referer"]
+            if r.get("origin"):
+                headers["Origin"] = r["origin"]
 
         self.last_dl_route = ""
         async with self.session.get(
@@ -1000,7 +1089,7 @@ async def download_hls_to_mp4(
     is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
     relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
     eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
-    log(f"[Fetch Engine] Edge Bridge: {'READY' if (eff_msm and relay_key) else 'off'} | Authorized Proxy: {'READY' if eff_proxy else 'off'}")
+    log(f"[Fetch Engine] Chrome-TLS: {'READY ✓' if HAS_CURL_CFFI else 'aio-pw'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'} | Authorized Proxy: {'READY' if eff_proxy else 'off'}")
 
     fetcher = AdaptiveFetcher(
         session, sig, start_unix,

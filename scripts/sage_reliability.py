@@ -217,6 +217,15 @@ def classify_http_error(
             request_id=req_id, message=clean_msg, recommendation=rec,
         )
 
+    if status == 400 and ("upstream /api/fetch" in low or "temporarily unavailable" in low):
+        delay = compute_backoff_delay(retry_count, 2.0, 30.0)
+        return ErrorDiagnostic(
+            stage=stage, provider=provider, http_status=status, category=ErrorCategory.UPSTREAM_5XX,
+            retry_count=retry_count, retryable=True, retry_delay_sec=delay,
+            request_id=req_id, message=clean_msg,
+            recommendation="Upstream stream playlist not ready yet — retry on next cycle."
+        )
+
     if status in (408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525):
         delay = compute_backoff_delay(retry_count, 1.5, 30.0)
         return ErrorDiagnostic(
