@@ -513,10 +513,76 @@ class TestHlsCloudFrontAuth(unittest.TestCase):
                 skip_remux=True,
             )
         )
-        self.assertEqual(dl_proxy_calls, [decoded_cdn])
+        self.assertEqual(dl_proxy_calls, [seg_url_in_m3u8])
         self.assertEqual(dl_meta["segments_ok"], 1)
         with open(out_path, "rb") as fh:
             self.assertEqual(fh.read(), seg0)
+
+
+    # 11. Falls back from msm-edge-bridge-orig to decoded msm-edge-bridge, skips blocked seg-proxy on repeat hosts,
+    #     and aggregates ALL route errors instead of masking them with seg-proxy: Host Not Allowed.
+    def test_11_seg_fallback_and_aggregated_route_diagnostics(self):
+        decoded_cdn = "https://f-cdn.b-s1-qbg.de5.net/chunk_0002.mp4"
+        seg_b64 = base64.urlsafe_b64encode(decoded_cdn.encode("utf-8")).decode("ascii").rstrip("=")
+        seg_url_in_m3u8 = f"https://pw.studyparcham.in/api/fetch?seg={seg_b64}"
+        master_url = "https://studyx1.pages.dev/g/relay-fetch?batchId=b11&videoId=v11"
+        m3u8 = f"#EXTM3U\n#EXTINF:120.0,\n{seg_url_in_m3u8}\n#EXT-X-ENDLIST\n"
+        seg0 = make_fake_seg(b"t11_fcdn_seg0")
+
+        # Sub-case A: orig /g/dl-proxy returns 403, decoded /g/dl-proxy succeeds!
+        dl_calls = []
+        def handler_ok(method, url, headers, jb):
+            if method == "GET" and "/g/relay-fetch" in url:
+                return FakeResp(200, m3u8, url=url)
+            if method == "POST" and url == "https://studyx1.pages.dev/g/dl-proxy":
+                dl_calls.append(jb.get("url"))
+                if jb.get("url") == seg_url_in_m3u8:
+                    return FakeResp(403, '{"error":"sp-relay:403"}')
+                return FakeResp(200, seg0, headers={"X-MSM-Chunk-Ok": "1"}, url=url)
+            return FakeResp(403, "Unexpected")
+
+        http_ok = RecordingHttpMock(handler_ok)
+        out_path, _, _ = asyncio.run(
+            smu.download_hls_to_mp4(
+                http_ok, master_url, "480p", self.tmp,
+                proxy_base="https://ext-proxy.example",
+                relay_key="rk_11", msm_origin="https://studyx1.pages.dev",
+                batch_id="b11", video_id="v11", skip_remux=True,
+            )
+        )
+        self.assertEqual(dl_calls, [seg_url_in_m3u8, decoded_cdn])
+        with open(out_path, "rb") as fh:
+            self.assertEqual(fh.read(), seg0)
+
+        # Sub-case B: ALL routes fail; seg-proxy returns Host Not Allowed; error MUST preserve /g/dl-proxy diagnostics
+        #             AND block seg-proxy on subsequent call for the same host.
+        proxy_hits = {"n": 0}
+        def handler_all_fail(method, url, headers, jb):
+            if method == "POST" and url == "https://studyx1.pages.dev/g/dl-proxy":
+                return FakeResp(502, '{"error":"Chunk fetch failed (HTTP 403) [direct-clean:html]"}')
+            if "ext-proxy.example" in url:
+                proxy_hits["n"] += 1
+                return FakeResp(403, "Host Not Allowed")
+            return FakeResp(403, "Forbidden CDN")
+
+        http_fail = RecordingHttpMock(handler_all_fail)
+        fetcher = smu.AdaptiveFetcher(
+            http_fail, {}, "", proxy_base="https://ext-proxy.example",
+            relay_key="rk_11", msm_origin="https://studyx1.pages.dev",
+        )
+        with self.assertRaises(sr.PipelineError) as ctx:
+            asyncio.run(fetcher.fetch(seg_url_in_m3u8, as_text=False, retries=1, stage="hls_segment"))
+        msg = ctx.exception.diag.message
+        self.assertIn("msm-edge-bridge-orig:502", msg)
+        self.assertIn("msm-edge-bridge:502", msg)
+        self.assertIn("seg-proxy:403", msg)
+        self.assertIn("f-cdn.b-s1-qbg.de5.net", fetcher.blocked_proxy_hosts)
+        self.assertEqual(proxy_hits["n"], 1)
+
+        # Second call skips blocked ext-proxy completely!
+        with self.assertRaises(sr.PipelineError):
+            asyncio.run(fetcher.fetch(seg_url_in_m3u8, as_text=False, retries=1, stage="hls_segment"))
+        self.assertEqual(proxy_hits["n"], 1)
 
 
 if __name__ == "__main__":
