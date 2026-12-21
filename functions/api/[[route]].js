@@ -34,6 +34,96 @@ function clampLeaseMs(rawMs, fallback = DEFAULT_LEASE_MS) {
   return Math.max(60 * 1000, Math.min(MAX_LEASE_MS, Math.floor(n)));
 }
 
+const DIRECT_MAX_CHUNK_BYTES = 19 * 1024 * 1024 + 512 * 1024; // 19.5 MB ceiling (under Telegram 20 MB getFile limit)
+const DIRECT_MAX_CHUNKS = 500; // Up to 500 x 16 MB = 8 GB per file!
+
+async function resolveChunkChannelId(env) {
+  const fromEnv = String(env.CHUNK_CHANNEL_ID || env.TG_CHANNEL_ID || env.STORAGE_CHANNEL_ID || "").trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const row = await env.DB.prepare(`SELECT value FROM sage_settings WHERE key = 'chunk_channel_id' LIMIT 1`).first();
+    if (row && row.value) return String(row.value).trim();
+  } catch (_) {}
+  return "";
+}
+
+async function telegramSendChunkDocument(botToken, chatId, filename, bytesBuf) {
+  const endpoint = `https://api.telegram.org/bot${botToken}/sendDocument`;
+  let lastErr = "Telegram sendDocument failed";
+  let lastStatus = 502;
+  let retryAfterSec = 0;
+
+  for (let att = 0; att < 2; att++) {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("disable_notification", "true");
+    form.append("document", new Blob([bytesBuf], { type: "application/octet-stream" }), filename);
+
+    let res;
+    try {
+      res = await fetch(endpoint, { method: "POST", body: form });
+    } catch (err) {
+      lastErr = `Telegram network error: ${sanitizeDiagText(err?.message || err, 140)}`;
+      lastStatus = 502;
+      if (att === 0) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      break;
+    }
+
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok && data?.result) {
+      const msg = data.result;
+      const doc = msg.document || msg.video || msg.audio;
+      const fileId = doc?.file_id ? String(doc.file_id) : "";
+      if (fileId) {
+        return { ok: true, bot_file_id: fileId, msg_id: Number(msg.message_id || 0) || null };
+      }
+      lastErr = "Telegram response missing document.file_id";
+      lastStatus = 502;
+      break;
+    }
+
+    const tgCode = Number(data?.error_code || res.status || 502);
+    const tgDesc = sanitizeDiagText(data?.description || `HTTP ${res.status}`, 180);
+    if (tgCode === 429) {
+      const ra = Math.max(1, Math.min(60, Number(data?.parameters?.retry_after || 5)));
+      retryAfterSec = ra;
+      lastErr = `Telegram FloodWait (${ra}s): ${tgDesc}`;
+      lastStatus = 429;
+      if (att === 0 && ra <= 10) {
+        await new Promise((r) => setTimeout(r, (ra + 1) * 1000));
+        continue;
+      }
+      break;
+    }
+    lastErr = `Telegram HTTP ${tgCode}: ${tgDesc}`;
+    lastStatus = tgCode >= 400 && tgCode < 500 ? tgCode : 502;
+    if (att === 0 && lastStatus >= 500) {
+      await new Promise((r) => setTimeout(r, 1200));
+      continue;
+    }
+    break;
+  }
+
+  return { ok: false, status: lastStatus, error: lastErr, retryAfterSec };
+}
+
+async function telegramVerifyFileAccessible(botToken, fileId) {
+  try {
+    const res = await fetch(
+      `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(fileId)}`,
+      { method: "GET" }
+    );
+    const data = await res.json().catch(() => null);
+    return Boolean(res.ok && data?.ok && data?.result?.file_path);
+  } catch (_) {
+    return false;
+  }
+}
+
+
 export async function onRequest(context) {
   const { request, env, params } = context;
   const waitUntil = typeof context.waitUntil === "function" ? context.waitUntil.bind(context) : null;
@@ -79,14 +169,17 @@ export async function onRequest(context) {
   if (route === "me" && request.method === "GET") {
     const auth = await verifyAuth(request, env, waitUntil);
     const repo = cleanRepo(env.GITHUB_REPO);
+    const chunkCh = await resolveChunkChannelId(env);
     return jsonRes({
       ok: true,
-      version: "5.0-dr-verified",
+      version: "5.1-direct-resumable",
       authenticated: auth.ok,
       isAdmin: auth.isAdmin,
       actor: auth.ok ? auth.actor : "",
       githubReady: Boolean(env.GITHUB_PAT && repo),
       botReady: Boolean(env.BOT_TOKEN),
+      chunkChannelConfigured: Boolean(chunkCh),
+      directUploadReady: Boolean(env.BOT_TOKEN && chunkCh),
       repo: auth.isAdmin ? repo : "",
     });
   }
@@ -908,6 +1001,352 @@ export async function onRequest(context) {
       job_id: jobId,
       backup_id: videoId,
       urls: { stream: `${origin}/v/${videoId}.mp4`, download: `${origin}/v/${videoId}.mp4?dl=1` },
+    });
+  }
+
+
+  // --- ADMIN SETTINGS (e.g. CHUNK_CHANNEL_ID for Direct Large-File Uploads) ---
+  if (route === "settings" && request.method === "GET") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin key required" }, 403);
+    const chunkCh = await resolveChunkChannelId(env);
+    return jsonRes({
+      ok: true,
+      chunk_channel_id: chunkCh,
+      from_env: Boolean(env.CHUNK_CHANNEL_ID || env.TG_CHANNEL_ID || env.STORAGE_CHANNEL_ID),
+      bot_ready: Boolean(env.BOT_TOKEN),
+      direct_upload_ready: Boolean(env.BOT_TOKEN && chunkCh),
+    });
+  }
+
+  if (route === "settings" && request.method === "POST") {
+    if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin key required" }, 403);
+    const body = await request.json().catch(() => ({}));
+    const ch = String(body.chunk_channel_id || "").trim();
+    if (!ch || !/^-?\d{5,20}$/.test(ch)) {
+      return jsonRes({ ok: false, error: "Invalid Telegram Channel ID (expected numeric ID like -100xxxxxxxxxx)." }, 400);
+    }
+    await env.DB.prepare(
+      `INSERT INTO sage_settings (key, value, updated_at) VALUES ('chunk_channel_id', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+    ).bind(ch, Date.now()).run();
+    return jsonRes({ ok: true, chunk_channel_id: ch, direct_upload_ready: Boolean(env.BOT_TOKEN && ch) });
+  }
+
+  // --- DIRECT RESUMABLE LARGE-FILE UPLOAD (16-19 MB Chunks -> Telegram Bot API -> Verified D1) ---
+  if (route === "direct-upload/init" && request.method === "POST") {
+    if (!auth.isAdmin && !(auth.scopes || []).includes("upload")) {
+      return jsonRes({ ok: false, error: "Upload scope required" }, 403);
+    }
+    const botToken = String(env.BOT_TOKEN || "").trim();
+    if (!botToken) {
+      return jsonRes({ ok: false, code: "MISSING_BOT_TOKEN", error: "BOT_TOKEN is not configured in S.A.G.E Cloud Cloudflare Pages env." }, 503);
+    }
+    const chunkChannelId = await resolveChunkChannelId(env);
+    if (!chunkChannelId) {
+      return jsonRes({
+        ok: false,
+        code: "MISSING_CHANNEL_ID",
+        error: "CHUNK_CHANNEL_ID is not set. Save your Telegram Chunk Channel ID (-100...) in S.A.G.E Cloud Direct Upload settings or Cloudflare Pages Env.",
+      }, 400);
+    }
+
+    const body = await request.json().catch(() => null);
+    if (!body) return jsonRes({ ok: false, error: "Invalid JSON body" }, 400);
+
+    const title = String(body.title || body.filename || "Uploaded Video").trim().slice(0, 160);
+    const fileSize = Math.floor(Number(body.file_size || 0));
+    const chunkSize = Math.floor(Number(body.chunk_size || (16 * 1024 * 1024)));
+    const totalChunks = Math.floor(Number(body.total_chunks || Math.ceil(fileSize / Math.max(1, chunkSize))));
+    const duration = Math.max(0, Math.floor(Number(body.duration || 0)));
+    const width = Math.max(0, Math.floor(Number(body.width || 0)));
+    const height = Math.max(0, Math.floor(Number(body.height || 0)));
+    const fingerprint = String(body.fingerprint || "").replace(/[^a-zA-Z0-9:_-]/g, "").slice(0, 96);
+    const extKey = buildExtKey(body.batch_id, body.video_id, body.ext_key);
+    const forceNew = Boolean(body.force_new);
+
+    if (!Number.isFinite(fileSize) || fileSize <= 0) {
+      return jsonRes({ ok: false, error: "Invalid file_size (must be > 0)" }, 400);
+    }
+    if (!Number.isInteger(chunkSize) || chunkSize < 256 * 1024 || chunkSize > DIRECT_MAX_CHUNK_BYTES) {
+      return jsonRes({ ok: false, error: `Invalid chunk_size (allowed 256 KB to ${DIRECT_MAX_CHUNK_BYTES} bytes)` }, 400);
+    }
+    if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > DIRECT_MAX_CHUNKS) {
+      return jsonRes({ ok: false, error: `total_chunks out of range (1..${DIRECT_MAX_CHUNKS})` }, 400);
+    }
+    const expectedTotal = Math.ceil(fileSize / chunkSize);
+    if (expectedTotal !== totalChunks) {
+      return jsonRes({ ok: false, error: `total_chunks (${totalChunks}) does not match ceil(file_size/chunk_size) (${expectedTotal})` }, 400);
+    }
+
+    const now = Date.now();
+    const idemKey = fingerprint ? `direct:${fingerprint}:${fileSize}:${totalChunks}` : "";
+    let jobRow = null;
+    let resumed = false;
+
+    if (idemKey && !forceNew) {
+      const existing = await env.DB.prepare(
+        `SELECT * FROM backup_jobs WHERE idempotency_key = ? LIMIT 1`
+      ).bind(idemKey).first();
+      if (existing) {
+        if (existing.state === "VERIFIED") {
+          const vid = await env.DB.prepare(`SELECT id, file_size, total_chunks FROM videos WHERE id = ? AND status = 'VERIFIED' LIMIT 1`).bind(existing.backup_id).first();
+          if (vid && Number(vid.total_chunks || 0) === totalChunks) {
+            return jsonRes({
+              ok: true,
+              already_verified: true,
+              resumed: true,
+              job_id: existing.job_id,
+              backup_id: existing.backup_id,
+              total_chunks: totalChunks,
+              chunk_size: chunkSize,
+              uploaded_chunks: Array.from({ length: totalChunks }, (_, i) => i),
+              missing_chunks: [],
+              urls: {
+                stream: `${origin}/v/${vid.id}.mp4`,
+                download: `${origin}/v/${vid.id}.mp4?dl=1`,
+                probe: `${origin}/v/${vid.id}.mp4?probe=1`,
+              },
+            });
+          }
+        } else if (existing.state !== "FAILED_PERMANENT" && Number(existing.file_size) === fileSize && Number(existing.expected_chunks) === totalChunks) {
+          jobRow = existing;
+          resumed = true;
+          await env.DB.prepare(
+            `UPDATE backup_jobs SET title = ?, ext_key = COALESCE(?, ext_key), duration = CASE WHEN ? > 0 THEN ? ELSE duration END, width = CASE WHEN ? > 0 THEN ? ELSE width END, height = CASE WHEN ? > 0 THEN ? ELSE height END, updated_at = ? WHERE job_id = ?`
+          ).bind(title, extKey || null, duration, duration, width, width, height, height, now, existing.job_id).run();
+        }
+      }
+    }
+
+    if (!jobRow) {
+      const jobId = `job_${randomHex(8)}`;
+      const backupId = `sg_${randomHex(6)}`;
+      const uniqueIdem = idemKey ? (forceNew ? `${idemKey}:${randomHex(4)}` : idemKey) : null;
+      await env.DB.prepare(
+        `INSERT INTO backup_jobs
+         (job_id, backup_id, ext_key, idempotency_key, title, mode, source_type, state, file_size, expected_chunks, duration, width, height, sha256, source_tag, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'chunks_only', 'direct_local', 'UPLOADING_CHUNKS', ?, ?, ?, ?, ?, ?, 'direct-upload', ?, ?)`
+      ).bind(
+        jobId, backupId, extKey || null, uniqueIdem, title, fileSize, totalChunks, duration, width, height, fingerprint || null, now, now
+      ).run();
+      jobRow = { job_id: jobId, backup_id: backupId, file_size: fileSize, expected_chunks: totalChunks };
+    }
+
+    const { results: doneRows } = await env.DB.prepare(
+      `SELECT chunk_index FROM backup_chunk_checkpoints WHERE job_id = ? AND status = 'UPLOADED' AND bot_file_id IS NOT NULL ORDER BY chunk_index ASC`
+    ).bind(jobRow.job_id).all();
+    const doneSet = new Set((doneRows || []).map((r) => Number(r.chunk_index)));
+    const uploadedChunks = [];
+    const missingChunks = [];
+    for (let i = 0; i < totalChunks; i++) {
+      if (doneSet.has(i)) uploadedChunks.push(i);
+      else missingChunks.push(i);
+    }
+
+    return jsonRes({
+      ok: true,
+      already_verified: false,
+      resumed,
+      job_id: jobRow.job_id,
+      backup_id: jobRow.backup_id,
+      total_chunks: totalChunks,
+      chunk_size: chunkSize,
+      uploaded_chunks: uploadedChunks,
+      missing_chunks: missingChunks,
+    });
+  }
+
+  if (route === "direct-upload/chunk" && request.method === "POST") {
+    if (!auth.isAdmin && !(auth.scopes || []).includes("upload")) {
+      return jsonRes({ ok: false, error: "Upload scope required" }, 403);
+    }
+    const botToken = String(env.BOT_TOKEN || "").trim();
+    const chunkChannelId = await resolveChunkChannelId(env);
+    if (!botToken || !chunkChannelId) {
+      return jsonRes({ ok: false, error: "Direct upload not configured (BOT_TOKEN / CHUNK_CHANNEL_ID missing)." }, 503);
+    }
+
+    const jobId = String(url.searchParams.get("job_id") || request.headers.get("X-Job-Id") || "").trim();
+    const chunkIndex = Number(url.searchParams.get("chunk_index") ?? request.headers.get("X-Chunk-Index"));
+    const byteStart = Number(url.searchParams.get("byte_start") ?? request.headers.get("X-Byte-Start"));
+    const byteEnd = Number(url.searchParams.get("byte_end") ?? request.headers.get("X-Byte-End"));
+
+    if (!jobId || !Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      return jsonRes({ ok: false, error: "Missing or invalid job_id / chunk_index" }, 400);
+    }
+    if (!Number.isInteger(byteStart) || !Number.isInteger(byteEnd) || byteStart < 0 || byteEnd < byteStart) {
+      return jsonRes({ ok: false, error: "Invalid byte_start / byte_end range" }, 400);
+    }
+
+    const job = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE job_id = ? LIMIT 1`).bind(jobId).first();
+    if (!job) return jsonRes({ ok: false, error: "Upload job not found" }, 404);
+    if (chunkIndex >= Number(job.expected_chunks || 0)) {
+      return jsonRes({ ok: false, error: `chunk_index ${chunkIndex} out of bounds` }, 400);
+    }
+    if (byteEnd >= Number(job.file_size || 0)) {
+      return jsonRes({ ok: false, error: `byte_end ${byteEnd} exceeds file_size ${job.file_size}` }, 400);
+    }
+
+    const existingCkpt = await env.DB.prepare(
+      `SELECT bot_file_id, msg_id, expected_size FROM backup_chunk_checkpoints WHERE job_id = ? AND chunk_index = ? AND status = 'UPLOADED' LIMIT 1`
+    ).bind(jobId, chunkIndex).first();
+    if (existingCkpt && existingCkpt.bot_file_id) {
+      return jsonRes({
+        ok: true,
+        skipped: true,
+        chunk_index: chunkIndex,
+        bot_file_id: existingCkpt.bot_file_id,
+        msg_id: existingCkpt.msg_id,
+        chunk_size: existingCkpt.expected_size,
+      });
+    }
+
+    const rawBuf = await request.arrayBuffer();
+    const expectedLen = byteEnd - byteStart + 1;
+    if (!rawBuf || rawBuf.byteLength === 0) {
+      return jsonRes({ ok: false, error: "Empty chunk payload" }, 400);
+    }
+    if (rawBuf.byteLength > DIRECT_MAX_CHUNK_BYTES) {
+      return jsonRes({ ok: false, error: `Chunk size ${rawBuf.byteLength} exceeds max ${DIRECT_MAX_CHUNK_BYTES}` }, 413);
+    }
+    if (rawBuf.byteLength !== expectedLen) {
+      return jsonRes({ ok: false, error: `Chunk byte length mismatch: received ${rawBuf.byteLength}, expected ${expectedLen}` }, 400);
+    }
+
+    const partName = `${job.backup_id}_p${String(chunkIndex).padStart(4, "0")}.bin`;
+    const tg = await telegramSendChunkDocument(botToken, chunkChannelId, partName, rawBuf);
+    if (!tg.ok) {
+      const extra = tg.retryAfterSec ? { "Retry-After": String(tg.retryAfterSec) } : {};
+      return jsonRes({ ok: false, error: tg.error, retryable: tg.status === 429 || tg.status >= 500, retry_after: tg.retryAfterSec || 0 }, tg.status || 502, extra);
+    }
+
+    const now = Date.now();
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO backup_chunk_checkpoints
+         (job_id, backup_id, chunk_index, byte_start, byte_end, expected_size, bot_file_id, msg_id, status, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'UPLOADED', ?)
+         ON CONFLICT(job_id, chunk_index) DO UPDATE SET
+           byte_start = excluded.byte_start,
+           byte_end = excluded.byte_end,
+           expected_size = excluded.expected_size,
+           bot_file_id = excluded.bot_file_id,
+           msg_id = excluded.msg_id,
+           status = 'UPLOADED',
+           updated_at = excluded.updated_at`
+      ).bind(jobId, job.backup_id, chunkIndex, byteStart, byteEnd, rawBuf.byteLength, tg.bot_file_id, tg.msg_id, now),
+      env.DB.prepare(`UPDATE backup_jobs SET state = 'UPLOADING_CHUNKS', updated_at = ? WHERE job_id = ?`).bind(now, jobId),
+    ]);
+
+    return jsonRes({
+      ok: true,
+      skipped: false,
+      chunk_index: chunkIndex,
+      bot_file_id: tg.bot_file_id,
+      msg_id: tg.msg_id,
+      chunk_size: rawBuf.byteLength,
+    });
+  }
+
+  if (route === "direct-upload/complete" && request.method === "POST") {
+    if (!auth.isAdmin && !(auth.scopes || []).includes("upload")) {
+      return jsonRes({ ok: false, error: "Upload scope required" }, 403);
+    }
+    const botToken = String(env.BOT_TOKEN || "").trim();
+    const body = await request.json().catch(() => null);
+    const jobId = String(body?.job_id || "").trim();
+    if (!jobId) return jsonRes({ ok: false, error: "Missing job_id" }, 400);
+
+    const job = await env.DB.prepare(`SELECT * FROM backup_jobs WHERE job_id = ? LIMIT 1`).bind(jobId).first();
+    if (!job) return jsonRes({ ok: false, error: "Upload job not found" }, 404);
+
+    const { results: ckpts } = await env.DB.prepare(
+      `SELECT chunk_index, bot_file_id, msg_id, byte_start, byte_end, expected_size AS chunk_size
+       FROM backup_chunk_checkpoints
+       WHERE job_id = ? AND status = 'UPLOADED' AND bot_file_id IS NOT NULL
+       ORDER BY chunk_index ASC`
+    ).bind(jobId).all();
+
+    const chunks = Array.isArray(ckpts) ? ckpts : [];
+    const manifestCheck = validateChunkManifest(chunks, Number(job.file_size || 0));
+    if (!manifestCheck.ok) {
+      return jsonRes({
+        ok: false,
+        error: `Incomplete or invalid chunks (${chunks.length}/${job.expected_chunks}): ${manifestCheck.error}`,
+      }, 422);
+    }
+
+    if (botToken) {
+      const firstOk = await telegramVerifyFileAccessible(botToken, chunks[0].bot_file_id);
+      const lastOk = chunks.length > 1 ? await telegramVerifyFileAccessible(botToken, chunks[chunks.length - 1].bot_file_id) : firstOk;
+      if (!firstOk || !lastOk) {
+        return jsonRes({ ok: false, error: "Telegram verification probe failed for uploaded chunks — please retry completion." }, 502);
+      }
+    }
+
+    const now = Date.now();
+    const vidId = String(job.backup_id);
+    const finalTitle = String(body?.title || job.title || "Uploaded Video").trim().slice(0, 160);
+    const extKey = buildExtKey(body?.batch_id, body?.video_id, body?.ext_key || job.ext_key || "");
+    const duration = Math.max(0, Math.floor(Number(body?.duration || job.duration || 0)));
+    const width = Math.max(0, Math.floor(Number(body?.width || job.width || 0)));
+    const height = Math.max(0, Math.floor(Number(body?.height || job.height || 0)));
+
+    const stmts = [
+      env.DB.prepare(
+        `INSERT INTO videos
+         (id, title, file_size, duration, width, height, sha256, mode, total_chunks, full_msg_id, full_channel_id, source_tag, ext_key, status, verified_at, job_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'chunks_only', ?, NULL, NULL, 'direct-upload', ?, 'VERIFIED', ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           title = excluded.title,
+           file_size = excluded.file_size,
+           duration = CASE WHEN excluded.duration > 0 THEN excluded.duration ELSE videos.duration END,
+           width = CASE WHEN excluded.width > 0 THEN excluded.width ELSE videos.width END,
+           height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE videos.height END,
+           total_chunks = excluded.total_chunks,
+           ext_key = COALESCE(excluded.ext_key, videos.ext_key),
+           status = 'VERIFIED',
+           verified_at = excluded.verified_at,
+           job_id = excluded.job_id`
+      ).bind(vidId, finalTitle, Number(job.file_size), duration, width, height, job.sha256 || null, chunks.length, extKey || null, now, jobId, now),
+      env.DB.prepare(`DELETE FROM chunks WHERE video_id = ?`).bind(vidId),
+    ];
+
+    for (const c of chunks) {
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO chunks (video_id, chunk_index, bot_file_id, msg_id, byte_start, byte_end, chunk_size)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).bind(vidId, Number(c.chunk_index), String(c.bot_file_id), c.msg_id ? Number(c.msg_id) : null, Number(c.byte_start), Number(c.byte_end), Number(c.chunk_size))
+      );
+    }
+
+    stmts.push(
+      env.DB.prepare(
+        `UPDATE backup_jobs SET state = 'VERIFIED', verified_at = ?, updated_at = ? WHERE job_id = ?`
+      ).bind(now, now, jobId)
+    );
+
+    for (let i = 0; i < stmts.length; i += 40) {
+      await env.DB.batch(stmts.slice(i, i + 40));
+    }
+
+    const purgeJob = caches.default.delete(metaCacheRequest(vidId, origin)).catch(() => {});
+    if (typeof waitUntil === "function") waitUntil(purgeJob);
+
+    return jsonRes({
+      ok: true,
+      id: vidId,
+      status: "VERIFIED",
+      title: finalTitle,
+      file_size: Number(job.file_size),
+      total_chunks: chunks.length,
+      ext_key: extKey || null,
+      urls: {
+        stream: `${origin}/v/${vidId}.mp4`,
+        download: `${origin}/v/${vidId}.mp4?dl=1`,
+        probe: `${origin}/v/${vidId}.mp4?probe=1`,
+      },
     });
   }
 
