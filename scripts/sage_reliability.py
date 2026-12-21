@@ -25,7 +25,8 @@ from urllib.parse import urlparse
 
 _SECRET_PATTERNS = [
     (re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}", re.I), "bot[REDACTED]"),
-    (re.compile(r"(Signature|Policy|Key-Pair-Id|Expires|token|api_key|key|secret|auth|password)=([^&\s\"']+)", re.I), r"\1=[REDACTED]"),
+    (re.compile(r"(CloudFront-(?:Policy|Signature|Key-Pair-Id)|Signature|Policy|Key-Pair-Id|Expires|token|api_key|key|secret|auth|password)=([^&;\s\"']+)", re.I), r"\1=[REDACTED]"),
+    (re.compile(r"\b(Set-Cookie|Cookie)\s*:\s*[^\r\n]+", re.I), r"\1: [REDACTED]"),
     (re.compile(r"\bsgk_[a-f0-9]{12,}\b", re.I), "sgk_[REDACTED]"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "gh_[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_[REDACTED]"),
@@ -63,6 +64,7 @@ class ErrorCategory(str, Enum):
     NETWORK_TRANSIENT = "NETWORK_TRANSIENT"
     INCOMPLETE_RESPONSE = "INCOMPLETE_RESPONSE"
     SIGNED_URL_EXPIRED = "SIGNED_URL_EXPIRED"
+    MISSING_AUTH_KEY = "MISSING_AUTH_KEY"
     TELEGRAM_FLOODWAIT = "TELEGRAM_FLOODWAIT"
     TELEGRAM_ERROR = "TELEGRAM_ERROR"
     D1_ERROR = "D1_ERROR"
@@ -173,6 +175,14 @@ def classify_http_error(
         )
 
     if status in (401, 403):
+        if "missingkey" in low or "missing key-pair-id" in low or "key-pair-id query parameter" in low:
+            return ErrorDiagnostic(
+                stage=stage, provider=provider, http_status=status,
+                category=ErrorCategory.MISSING_AUTH_KEY,
+                retry_count=retry_count, retryable=False, retry_delay_sec=0.0,
+                request_id=req_id, message=clean_msg,
+                recommendation="CloudFront Key-Pair-Id query parameter or signed cookie missing; ensure authorized signed master URL or relay refresh provides valid CloudFront credentials."
+            )
         if sig_expired or any(k in low for k in ("expired", "accessdenied", "signature", "policy")):
             return ErrorDiagnostic(
                 stage=stage, provider=provider, http_status=status,

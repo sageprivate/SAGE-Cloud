@@ -137,10 +137,71 @@ def build_ext_key(batch_id: str, video_id: str, explicit: str = "") -> str:
     return v[:160]
 
 
+CF_SIG_CANON_MAP = {
+    "policy": "Policy",
+    "signature": "Signature",
+    "key-pair-id": "Key-Pair-Id",
+    "expires": "Expires",
+}
+CF_SIG_ORDER = ("Policy", "Signature", "Key-Pair-Id", "Expires")
+CF_COOKIE_NAMES = ("CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id")
+
+
+def unwrap_proxy_url(raw_url: str) -> str:
+    try:
+        p = urlparse(raw_url)
+        if re.match(r"^/proxy/", p.path, re.I):
+            rest = re.sub(r"^/proxy/+", "", p.path, flags=re.I)
+            if re.match(r"^https?://", rest, re.I):
+                return rest + (f"?{p.query}" if p.query else "")
+            if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}/", rest, re.I):
+                return f"https://{rest}" + (f"?{p.query}" if p.query else "")
+    except Exception:
+        pass
+    return raw_url
+
+
+def _raw_query_pairs(query_str: str) -> list[tuple[str, str]]:
+    """Parse raw query string without altering percent-encoding or '+' signs in CloudFront signatures."""
+    pairs: list[tuple[str, str]] = []
+    for part in str(query_str or "").split("&"):
+        if not part:
+            continue
+        if "=" in part:
+            k, v = part.split("=", 1)
+            pairs.append((k, v))
+        else:
+            pairs.append((part, ""))
+    return pairs
+
+
 def extract_cf_sig(raw_url: str) -> dict:
-    p = urlparse(raw_url)
-    qs = parse_qs(p.query, keep_blank_values=False)
-    return {k: qs[k][0] for k in ("Policy", "Signature", "Key-Pair-Id", "Expires") if k in qs and qs[k]}
+    """Extract CloudFront signed query params preserving exact raw encoded values (unwraps proxy paths safely)."""
+    clean = unwrap_proxy_url(str(raw_url or "").strip())
+    p = urlparse(clean)
+    found: dict[str, str] = {}
+    for k, v in _raw_query_pairs(p.query):
+        canon = CF_SIG_CANON_MAP.get(k.lower())
+        if canon and v and canon not in found:
+            found[canon] = v
+    return {k: found[k] for k in CF_SIG_ORDER if k in found}
+
+
+def has_complete_cf_sig(sig: dict) -> bool:
+    if not sig:
+        return False
+    return bool(sig.get("Key-Pair-Id") and sig.get("Signature") and (sig.get("Policy") or sig.get("Expires")))
+
+
+def has_any_cf_auth_params(raw_url: str) -> bool:
+    return bool(extract_cf_sig(raw_url))
+
+
+def extract_target_host(raw_url: str) -> str:
+    try:
+        return (urlparse(unwrap_proxy_url(str(raw_url or "").strip())).netloc or "").lower()
+    except Exception:
+        return ""
 
 
 def extract_start_param(raw_url: str) -> str:
@@ -163,66 +224,132 @@ def get_sig_expiry_sec(sig: dict) -> int:
     return 0
 
 
-def apply_cf_sig(raw_url: str, sig: dict, start_unix: str = "") -> str:
+def _cookie_domain_matches(host: str, domain: str) -> bool:
+    h = (host or "").strip().lower().split(":")[0]
+    d = (domain or "").strip().lower().lstrip(".")
+    if not h or not d:
+        return False
+    return h == d or h.endswith("." + d)
+
+
+def parse_set_cookie_headers(headers: Any, response_host: str) -> list[tuple[str, str, str]]:
+    """Extract (domain, name, value) tuples from Set-Cookie headers safely (supports aiohttp & dict mocks)."""
+    raw_headers: list[str] = []
+    if headers is None:
+        return []
+    if hasattr(headers, "getall"):
+        try:
+            raw_headers.extend(headers.getall("Set-Cookie", []))
+        except Exception:
+            pass
+    if not raw_headers and hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == "set-cookie":
+                if isinstance(v, (list, tuple)):
+                    raw_headers.extend(str(x) for x in v)
+                else:
+                    raw_headers.append(str(v))
+
+    parsed: list[tuple[str, str, str]] = []
+    for raw in raw_headers:
+        parts = [seg.strip() for seg in str(raw).split(";") if seg.strip()]
+        if not parts or "=" not in parts[0]:
+            continue
+        name, value = parts[0].split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if not name or not value:
+            continue
+        domain = (response_host or "").strip().lower().split(":")[0]
+        for attr in parts[1:]:
+            if "=" in attr:
+                ak, av = attr.split("=", 1)
+                if ak.strip().lower() == "domain" and av.strip():
+                    cand_dom = av.strip().lower().lstrip(".")
+                    # Only accept cookie domain that matches the responding host (prevents cross-domain poisoning)
+                    if not domain or _cookie_domain_matches(domain, cand_dom):
+                        domain = cand_dom
+        if domain:
+            parsed.append((domain, name, value))
+    return parsed
+
+
+def apply_cf_sig(raw_url: str, sig: dict, start_unix: str = "", *, allowed_host: str = "") -> str:
+    """Propagate CloudFront signed query params strictly to matching hosts without duplicating or overriding child auth."""
     p = urlparse(raw_url)
     path_low = p.path.lower()
-    # Never mutate relay/fetch endpoints or URLs that don't need any extra query params!
     if "/g/relay-fetch" in path_low or "/api/fetch" in path_low:
         return raw_url
-    existing_keys = set(parse_qs(p.query, keep_blank_values=True).keys())
-    add_parts = []
-    if sig and ("cloudfront.net" in p.netloc.lower() or "Signature=" in raw_url or "Policy=" in raw_url):
-        for k, v in sig.items():
-            if k not in existing_keys and v:
-                add_parts.append(f"{k}={v}")
-    if start_unix and path_low.endswith(".m3u8") and "start" not in existing_keys:
-        add_parts.append(f"start={start_unix}")
+
+    target_host = p.netloc.lower()
+    existing_pairs = _raw_query_pairs(p.query)
+    existing_lower = {k.lower() for k, _ in existing_pairs}
+
+    # Respect independently signed child URLs: if child already carries its own complete CloudFront signature,
+    # NEVER append or mix parent signature params into it!
+    child_sig = extract_cf_sig(raw_url)
+    child_has_own_sig = has_complete_cf_sig(child_sig)
+
+    host_eligible = False
+    if sig and not child_has_own_sig:
+        if allowed_host:
+            host_eligible = target_host == allowed_host.strip().lower()
+        else:
+            host_eligible = ("cloudfront.net" in target_host) or bool(child_sig)
+
+    add_parts: list[str] = []
+    if host_eligible:
+        # Never mix a parent's canned Expires with a child's custom Policy or vice versa
+        child_has_policy = "policy" in existing_lower
+        child_has_expires = "expires" in existing_lower
+        for k in CF_SIG_ORDER:
+            v = sig.get(k)
+            if not v or k.lower() in existing_lower:
+                continue
+            if k == "Expires" and child_has_policy:
+                continue
+            if k == "Policy" and child_has_expires:
+                continue
+            add_parts.append(f"{k}={v}")
+
+    if start_unix and path_low.endswith(".m3u8") and "start" not in existing_lower:
+        if not allowed_host or target_host == allowed_host.strip().lower():
+            add_parts.append(f"start={start_unix}")
+
     if not add_parts:
         return raw_url
     sep = "&" if p.query else "?"
     return f"{raw_url}{sep}{'&'.join(add_parts)}"
 
 
-def replace_cf_sig(raw_url: str, new_sig: dict, start_unix: str = "") -> str:
-    """Replace expired CloudFront Policy/Signature/Key-Pair-Id/Expires query params cleanly."""
+def replace_cf_sig(raw_url: str, new_sig: dict, start_unix: str = "", *, allowed_host: str = "") -> str:
+    """Replace expired CloudFront Policy/Signature/Key-Pair-Id/Expires query params cleanly on the matching host."""
     if not raw_url or not new_sig:
         return raw_url
     p = urlparse(raw_url)
     path_low = p.path.lower()
     if "/g/relay-fetch" in path_low or "/api/fetch" in path_low:
         return raw_url
-    if "cloudfront.net" not in p.netloc.lower() and "Signature=" not in raw_url and "Policy=" not in raw_url:
+    target_host = p.netloc.lower()
+    if allowed_host:
+        if target_host != allowed_host.strip().lower():
+            return raw_url
+    elif "cloudfront.net" not in target_host and not has_any_cf_auth_params(raw_url):
         return raw_url
+
     kept_pairs = []
-    for part in p.query.split("&"):
-        if not part:
+    for k, v in _raw_query_pairs(p.query):
+        if k.lower() in CF_SIG_CANON_MAP:
             continue
-        k = part.split("=", 1)[0]
-        if k in ("Policy", "Signature", "Key-Pair-Id", "Expires"):
-            continue
-        kept_pairs.append(part)
-    for k in ("Policy", "Signature", "Key-Pair-Id", "Expires"):
+        kept_pairs.append(f"{k}={v}" if v != "" else k)
+    for k in CF_SIG_ORDER:
         v = new_sig.get(k)
         if v:
             kept_pairs.append(f"{k}={v}")
-    if start_unix and path_low.endswith(".m3u8") and not any(x.startswith("start=") for x in kept_pairs):
+    if start_unix and path_low.endswith(".m3u8") and not any(x.lower().startswith("start=") for x in kept_pairs):
         kept_pairs.append(f"start={start_unix}")
     base = f"{p.scheme}://{p.netloc}{p.path}"
     return f"{base}?{'&'.join(kept_pairs)}" if kept_pairs else base
-
-
-def unwrap_proxy_url(raw_url: str) -> str:
-    try:
-        p = urlparse(raw_url)
-        if re.match(r"^/proxy/", p.path, re.I):
-            rest = re.sub(r"^/proxy/+", "", p.path, flags=re.I)
-            if re.match(r"^https?://", rest, re.I):
-                return rest + (f"?{p.query}" if p.query else "")
-            if re.match(r"^[a-z0-9.-]+\.[a-z]{2,}/", rest, re.I):
-                return f"https://{rest}" + (f"?{p.query}" if p.query else "")
-    except Exception:
-        pass
-    return raw_url
 
 
 def decode_fetch_seg_url(raw_url: str) -> tuple[str, str]:
@@ -245,19 +372,36 @@ def decode_fetch_seg_url(raw_url: str) -> tuple[str, str]:
     return "", ""
 
 
-def resolve_rel_url(base_url: str, rel: str) -> str:
-    clean = unwrap_proxy_url(rel.strip())
+def resolve_rel_url(
+    base_url: str,
+    rel: str,
+    *,
+    parent_sig: dict | None = None,
+    parent_host: str = "",
+    start_unix: str = "",
+) -> str:
+    """Resolve relative or absolute HLS child URI while safely propagating same-host CloudFront auth."""
+    clean_base = unwrap_proxy_url(str(base_url or "").strip())
+    clean = unwrap_proxy_url(str(rel or "").strip())
+    base_host = (parent_host or extract_target_host(clean_base)).lower()
+    eff_sig = parent_sig if parent_sig else extract_cf_sig(clean_base)
+
     if re.search(r"get-hls-key", clean, re.I):
-        p = urlparse(base_url.split("?")[0])
+        p = urlparse(clean_base.split("?")[0])
         idx = p.path.lower().find("/hls/")
         if idx >= 0:
-            return f"{p.scheme}://{p.netloc}{p.path[:idx]}/hls/enc.key"
-        parts = [x for x in p.path.split("/") if x]
-        if len(parts) >= 2:
-            return f"{p.scheme}://{p.netloc}/{parts[0]}/hls/enc.key"
-    if re.match(r"^https?://", clean, re.I):
-        return clean
-    return unwrap_proxy_url(urljoin(base_url.split("?")[0], clean))
+            resolved = f"{p.scheme}://{p.netloc}{p.path[:idx]}/hls/enc.key"
+        else:
+            parts = [x for x in p.path.split("/") if x]
+            resolved = f"{p.scheme}://{p.netloc}/{parts[0]}/hls/enc.key" if len(parts) >= 2 else clean
+    elif re.match(r"^https?://", clean, re.I):
+        resolved = clean
+    else:
+        resolved = unwrap_proxy_url(urljoin(clean_base.split("?")[0], clean))
+
+    if eff_sig and base_host:
+        return apply_cf_sig(resolved, eff_sig, start_unix=start_unix, allowed_host=base_host)
+    return resolved
 
 
 class AdaptiveFetcher:
@@ -272,9 +416,11 @@ class AdaptiveFetcher:
         relay_host: str = "",
         relay_key: str = "",
         msm_origin: str = "",
+        sig_host: str = "",
     ):
         self.session = session
-        self.sig = sig
+        self.sig = dict(sig or {})
+        self.sig_host = (sig_host or "").strip().lower()
         self.start_unix = start_unix
         self.proxy_base = (proxy_base or "").strip().rstrip("/")
         self.relay_host = (relay_host or "").strip().lower()
@@ -283,6 +429,33 @@ class AdaptiveFetcher:
         self.preferred_route = ""
         self.throttle_level = 0
         self.pause_until = 0.0
+        self.cookies_by_domain: dict[str, dict[str, str]] = {}
+        self.last_final_url: str = ""
+
+    def set_sig(self, new_sig: dict, host: str = ""):
+        self.sig = dict(new_sig or {})
+        if host:
+            self.sig_host = host.strip().lower()
+
+    def store_cookies_from_headers(self, headers: Any, host: str):
+        for dom, name, val in parse_set_cookie_headers(headers, host):
+            self.cookies_by_domain.setdefault(dom, {})[name] = val
+
+    def build_cookie_header(self, target_host: str) -> str:
+        if not self.cookies_by_domain or not target_host:
+            return ""
+        merged: dict[str, str] = {}
+        # Most specific domain wins over wildcard parent domain
+        for dom in sorted(self.cookies_by_domain.keys(), key=len):
+            if _cookie_domain_matches(target_host, dom):
+                merged.update(self.cookies_by_domain[dom])
+        if not merged:
+            return ""
+        return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+    def has_cf_cookies_for_host(self, target_host: str) -> bool:
+        hdr = self.build_cookie_header(target_host)
+        return ("CloudFront-Key-Pair-Id=" in hdr) and ("CloudFront-Signature=" in hdr)
 
     async def close(self):
         return None
@@ -317,6 +490,30 @@ class AdaptiveFetcher:
             self.pause_until = target
             log(f"  [Pacing] {reason} — waiting {sec:.1f}s...")
 
+    def _capture_response_auth(self, res: Any, fallback_url: str):
+        """Capture final redirected URL, signed query params, and host-scoped signed cookies from authorized responses."""
+        final_u = ""
+        try:
+            res_url = getattr(res, "url", None)
+            if res_url:
+                final_u = str(res_url)
+        except Exception:
+            final_u = ""
+        if not final_u and hasattr(res, "headers") and hasattr(res.headers, "get"):
+            final_u = str(res.headers.get("X-MSM-Final-Url") or res.headers.get("X-Final-Url") or "").strip()
+        effective_u = unwrap_proxy_url(final_u or fallback_url)
+        eff_host = extract_target_host(effective_u)
+        self.last_final_url = effective_u
+
+        # Preserve CloudFront/relay signed cookies strictly scoped to responding host
+        if hasattr(res, "headers"):
+            self.store_cookies_from_headers(res.headers, eff_host)
+
+        # If redirect or relay response exposed fresh CloudFront signed query params, adopt them for that host
+        redir_sig = extract_cf_sig(effective_u)
+        if has_complete_cf_sig(redir_sig) and eff_host:
+            self.set_sig(redir_sig, eff_host)
+
     async def _exec_one(
         self,
         r: dict,
@@ -327,6 +524,8 @@ class AdaptiveFetcher:
         is_msm_relay_path: bool,
     ) -> tuple[int, Any, Any]:
         kind = r["kind"]
+        target_host = extract_target_host(signed)
+        cookie_hdr = self.build_cookie_header(target_host)
 
         if kind == "msm_dl_proxy":
             bridge_url = f"{self.msm_origin}/g/dl-proxy"
@@ -336,16 +535,20 @@ class AdaptiveFetcher:
                 "Content-Type": "application/json",
                 "X-MSM-Relay-Key": self.relay_key,
             }
+            payload: dict[str, Any] = {"url": signed}
+            if cookie_hdr:
+                payload["cookie"] = cookie_hdr
             async with self.session.post(
                 bridge_url,
                 headers=headers,
-                json={"url": signed},
+                json=payload,
                 timeout=_make_timeout(max(timeout_sec, 45)),
             ) as res:
                 status = int(res.status)
                 if status in (200, 206):
                     if res.headers.get("X-MSM-Chunk-Ok") != "1":
                         return 403, '{"error":"Rejected unverified response from /g/dl-proxy (missing X-MSM-Chunk-Ok)"}', res.headers
+                    self._capture_response_auth(res, signed)
                     raw = await res.read()
                     ok_len, len_err = validate_response_completeness(raw, res.headers, status)
                     if not ok_len:
@@ -366,6 +569,8 @@ class AdaptiveFetcher:
         )
         req_host = urlparse(req_url).netloc.lower()
         headers = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*"}
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
         if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
 
@@ -377,6 +582,7 @@ class AdaptiveFetcher:
         ) as res:
             status = int(res.status)
             if status in (200, 206):
+                self._capture_response_auth(res, signed)
                 raw = await res.read()
                 ok_len, len_err = validate_response_completeness(raw, res.headers, status)
                 if not ok_len:
@@ -401,7 +607,7 @@ class AdaptiveFetcher:
         timeout_sec: int = 30,
         stage: str = "http_fetch",
     ):
-        signed = apply_cf_sig(raw_url, self.sig, self.start_unix)
+        signed = apply_cf_sig(raw_url, self.sig, self.start_unix, allowed_host=self.sig_host)
         last_diag: ErrorDiagnostic | None = None
         parsed_t = urlparse(signed)
         target_host = parsed_t.netloc.lower()
@@ -456,7 +662,8 @@ class AdaptiveFetcher:
                             log(f"  [Route Locked] Active route: {r['name']}")
                         return body
 
-                    exp_sec = get_sig_expiry_sec(self.sig)
+                    eff_sig = extract_cf_sig(eff_url) or (self.sig if (not self.sig_host or target_host == self.sig_host) else {})
+                    exp_sec = get_sig_expiry_sec(eff_sig)
                     sig_expired = bool(status in (401, 403) and exp_sec > 0 and time.time() >= exp_sec - 5)
                     body_json = None
                     if isinstance(body, str) and body.lstrip().startswith("{"):
@@ -477,7 +684,7 @@ class AdaptiveFetcher:
                         request_id=req_id,
                     )
                     last_diag = diag
-                    if diag.category == ErrorCategory.SIGNED_URL_EXPIRED:
+                    if diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.MISSING_AUTH_KEY):
                         raise PipelineError(diag)
                     if diag.retryable:
                         any_retryable = True
@@ -491,7 +698,7 @@ class AdaptiveFetcher:
                         break
                 except PipelineError as pe:
                     last_diag = pe.diag
-                    if pe.diag.category == ErrorCategory.SIGNED_URL_EXPIRED:
+                    if pe.diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.MISSING_AUTH_KEY):
                         raise
                     if pe.diag.retryable:
                         any_retryable = True
@@ -522,8 +729,37 @@ class AdaptiveFetcher:
         ))
 
 
-def parse_master_m3u8(text: str, base_url: str, target_quality: str) -> tuple[str, str]:
+def parse_master_m3u8(
+    text: str,
+    base_url: str,
+    target_quality: str,
+    *,
+    parent_sig: dict | None = None,
+    parent_host: str = "",
+    start_unix: str = "",
+) -> tuple[str, str]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    eff_host = (parent_host or extract_target_host(base_url)).lower()
+    eff_sig = dict(parent_sig) if parent_sig else extract_cf_sig(base_url)
+
+    # If master playlist came via an unsigned relay URL, check if any URI inside the master playlist
+    # carries an authorized CloudFront signature for its host so sibling unsigned URIs on the SAME host can use it.
+    inferred_sigs_by_host: dict[str, dict] = {}
+    if not eff_sig:
+        for ln in lines:
+            cand_u = ""
+            if not ln.startswith("#"):
+                cand_u = ln
+            elif 'URI="' in ln:
+                um = re.search(r'URI="([^"]+)"', ln)
+                if um:
+                    cand_u = um.group(1)
+            if cand_u:
+                cs = extract_cf_sig(cand_u)
+                ch = extract_target_host(cand_u)
+                if has_complete_cf_sig(cs) and ch and ch not in inferred_sigs_by_host:
+                    inferred_sigs_by_host[ch] = cs
+
     variants = []
     for i, ln in enumerate(lines):
         if ln.startswith("#EXT-X-STREAM-INF:"):
@@ -533,11 +769,21 @@ def parse_master_m3u8(text: str, base_url: str, target_quality: str) -> tuple[st
             bw = int(bw_m.group(1)) if bw_m else 0
             for j in range(i + 1, len(lines)):
                 if not lines[j].startswith("#"):
+                    raw_ref = lines[j]
+                    ref_host = extract_target_host(raw_ref) or eff_host
+                    use_sig = eff_sig if (eff_sig and ref_host == eff_host) else inferred_sigs_by_host.get(ref_host)
+                    use_host = eff_host if (eff_sig and ref_host == eff_host) else (ref_host if use_sig else eff_host)
                     variants.append({
                         "height": height,
                         "bw": bw,
                         "label": f"{height}p" if height else f"{bw // 1000}k",
-                        "url": resolve_rel_url(base_url, lines[j]),
+                        "url": resolve_rel_url(
+                            base_url,
+                            raw_ref,
+                            parent_sig=use_sig,
+                            parent_host=use_host,
+                            start_unix=start_unix,
+                        ),
                     })
                     break
     if not variants:
@@ -555,45 +801,56 @@ def parse_master_m3u8(text: str, base_url: str, target_quality: str) -> tuple[st
     return picked["url"], picked["label"]
 
 
-def parse_media_m3u8(text: str, base_url: str) -> dict:
+def parse_media_m3u8(
+    text: str,
+    base_url: str,
+    *,
+    parent_sig: dict | None = None,
+    parent_host: str = "",
+) -> dict:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    eff_host = (parent_host or extract_target_host(base_url)).lower()
+    eff_sig = dict(parent_sig) if parent_sig else extract_cf_sig(base_url)
+
     segs = []
-    media_seq = 0
     cur_key = None
-    init_map = ""
+    init_map = None
+    seq = 0
     total_dur = 0.0
     i = 0
     while i < len(lines):
         ln = lines[i]
         if ln.startswith("#EXT-X-MEDIA-SEQUENCE:"):
-            media_seq = int(ln.split(":", 1)[1].strip() or "0")
+            try:
+                seq = int(ln.split(":", 1)[1].strip())
+            except Exception:
+                pass
         elif ln.startswith("#EXT-X-MAP:"):
-            m = re.search(r'URI="([^"]+)"', ln, re.I)
+            m = re.search(r'URI="([^"]+)"', ln)
             if m:
-                init_map = resolve_rel_url(base_url, m.group(1))
+                init_map = resolve_rel_url(base_url, m.group(1), parent_sig=eff_sig, parent_host=eff_host)
         elif ln.startswith("#EXT-X-KEY:"):
-            mm = re.search(r"METHOD=([^,\s]+)", ln, re.I)
-            method = mm.group(1).upper() if mm else "NONE"
+            mm = re.search(r"METHOD=([^,\s]+)", ln)
+            method = mm.group(1) if mm else "NONE"
             if method == "NONE":
                 cur_key = None
             elif method == "AES-128":
-                um = re.search(r'URI="([^"]+)"', ln, re.I)
-                im = re.search(r"IV=0x([0-9a-fA-F]+)", ln, re.I)
+                um = re.search(r'URI="([^"]+)"', ln)
+                ivm = re.search(r"IV=0x([0-9a-fA-F]+)", ln)
                 cur_key = {
-                    "uri": resolve_rel_url(base_url, um.group(1)) if um else "",
-                    "iv_hex": im.group(1).zfill(32) if im else "",
+                    "uri": resolve_rel_url(base_url, um.group(1), parent_sig=eff_sig, parent_host=eff_host) if um else "",
+                    "iv_hex": ivm.group(1) if ivm else "",
                 }
         elif ln.startswith("#EXTINF:"):
-            try:
-                total_dur += float(ln[8:].split(",")[0] or "0")
-            except ValueError:
-                pass
+            dm = re.search(r"#EXTINF:([\d.]+)", ln)
+            dur = float(dm.group(1)) if dm else 0.0
+            total_dur += dur
             for j in range(i + 1, len(lines)):
                 if not lines[j].startswith("#"):
                     segs.append({
                         "idx": len(segs),
-                        "seq": media_seq + len(segs),
-                        "url": resolve_rel_url(base_url, lines[j]),
+                        "seq": seq + len(segs),
+                        "url": resolve_rel_url(base_url, lines[j], parent_sig=eff_sig, parent_host=eff_host),
                         "key": dict(cur_key) if cur_key else None,
                     })
                     i = j
@@ -632,7 +889,11 @@ async def download_hls_to_mp4(
     *,
     skip_remux: bool = False,
 ) -> tuple[str, str, dict]:
-    sig = extract_cf_sig(url)
+    orig_url = url
+    orig_sig = extract_cf_sig(url)
+    orig_sig_host = extract_target_host(url) if orig_sig else ""
+    sig = dict(orig_sig)
+    sig_host = orig_sig_host
     start_unix = start_hint or extract_start_param(url)
     exp_sec = get_sig_expiry_sec(sig)
     parsed_src = urlparse(url)
@@ -641,8 +902,8 @@ async def download_hls_to_mp4(
         eff_msm = f"{parsed_src.scheme}://{parsed_src.netloc}"
 
     def _build_fresh_relay_url() -> str:
-        if "/g/relay-fetch" in url.lower():
-            base_u = re.sub(r"([?&])(?:nocache|refresh)=[^&]*", r"\1", url, flags=re.I)
+        if "/g/relay-fetch" in orig_url.lower():
+            base_u = re.sub(r"([?&])(?:nocache|refresh)=[^&]*", r"\1", orig_url, flags=re.I)
             base_u = re.sub(r"&&+", "&", base_u).replace("?&", "?").rstrip("?&")
             sep = "&" if "?" in base_u else "?"
             return f"{base_u}{sep}nocache=1"
@@ -662,7 +923,10 @@ async def download_hls_to_mp4(
                 log(f"[Auto-Heal] Signature low ({rem_min:.1f}m) — proactively refreshing playlist via authorized /g/relay-fetch...")
                 url = fresh_u
                 parsed_src = urlparse(url)
-                sig = {}
+                # Keep original sig only if it has not yet expired; refreshed manifest will replace it if it returns a newer signature
+                if exp_sec <= time.time():
+                    sig = {}
+                    sig_host = ""
 
     is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
     relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
@@ -672,6 +936,7 @@ async def download_hls_to_mp4(
     fetcher = AdaptiveFetcher(
         session, sig, start_unix,
         proxy_base=eff_proxy, relay_host=relay_host, relay_key=relay_key, msm_origin=eff_msm,
+        sig_host=sig_host,
     )
     log("[Step 1/4] Fetching HLS playlist...")
     media_url = url
@@ -686,14 +951,74 @@ async def download_hls_to_mp4(
             recommendation="Verify source_url points to a valid HLS playlist."
         ))
 
+    # Respect final redirected URL as master base (e.g., 302 from relay -> signed CloudFront master.m3u8)
+    master_base_url = fetcher.last_final_url or media_url
+    master_sig = extract_cf_sig(master_base_url)
+    if has_complete_cf_sig(master_sig):
+        fetcher.set_sig(master_sig, extract_target_host(master_base_url))
+
     chosen_label = target_quality
     if "#EXT-X-STREAM-INF:" in media_text:
-        media_url, chosen_label = parse_master_m3u8(media_text, media_url, target_quality)
-        if not fetcher.sig:
-            fetcher.sig = extract_cf_sig(media_url)
-        media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=35, stage="hls_variant")
+        media_url, chosen_label = parse_master_m3u8(
+            media_text,
+            master_base_url,
+            target_quality,
+            parent_sig=fetcher.sig,
+            parent_host=fetcher.sig_host,
+            start_unix=start_unix,
+        )
+        variant_sig = extract_cf_sig(media_url)
+        variant_host = extract_target_host(media_url)
+        # If child variant has its own complete signature, adopt it strictly for variant_host (do not clobber unrelated host)
+        if has_complete_cf_sig(variant_sig) and variant_host:
+            fetcher.set_sig(variant_sig, variant_host)
 
-    parsed = parse_media_m3u8(media_text, media_url)
+        try:
+            media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=35, stage="hls_variant")
+        except PipelineError as var_err:
+            if var_err.diag.category in (ErrorCategory.MISSING_AUTH_KEY, ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.FORBIDDEN_403, ErrorCategory.AUTH_401):
+                fresh_u = _build_fresh_relay_url()
+                if fresh_u:
+                    log(f"  [Auto-Heal] Variant playlist auth failure ({var_err.diag.category.value}) — refreshing via authorized /g/relay-fetch?nocache=1...")
+                    old_sig, old_host = dict(fetcher.sig), fetcher.sig_host
+                    fetcher.sig = {}
+                    fetcher.sig_host = ""
+                    refreshed_txt = await fetcher.fetch(fresh_u, as_text=True, retries=3, timeout_sec=45, stage="hls_refresh")
+                    if not refreshed_txt or not refreshed_txt.lstrip().startswith("#EXTM3U"):
+                        fetcher.sig, fetcher.sig_host = old_sig, old_host
+                        raise
+                    ref_base = fetcher.last_final_url or fresh_u
+                    ref_sig = extract_cf_sig(ref_base)
+                    if has_complete_cf_sig(ref_sig):
+                        fetcher.set_sig(ref_sig, extract_target_host(ref_base))
+                    if "#EXT-X-STREAM-INF:" in refreshed_txt:
+                        media_url, chosen_label = parse_master_m3u8(
+                            refreshed_txt,
+                            ref_base,
+                            target_quality,
+                            parent_sig=fetcher.sig,
+                            parent_host=fetcher.sig_host,
+                            start_unix=start_unix,
+                        )
+                        v_sig2 = extract_cf_sig(media_url)
+                        if has_complete_cf_sig(v_sig2):
+                            fetcher.set_sig(v_sig2, extract_target_host(media_url))
+                        media_text = await fetcher.fetch(media_url, as_text=True, retries=3, timeout_sec=35, stage="hls_variant")
+                    else:
+                        media_url = ref_base
+                        media_text = refreshed_txt
+                else:
+                    raise
+            else:
+                raise
+        # Update media_url base if variant itself redirected to a final URL
+        if fetcher.last_final_url and "#EXTM3U" in media_text:
+            media_url = fetcher.last_final_url
+            v_fin_sig = extract_cf_sig(media_url)
+            if has_complete_cf_sig(v_fin_sig):
+                fetcher.set_sig(v_fin_sig, extract_target_host(media_url))
+
+    parsed = parse_media_m3u8(media_text, media_url, parent_sig=fetcher.sig, parent_host=fetcher.sig_host)
 
     is_dynamic_fetch_url = any(k in media_url.lower() for k in ("/g/relay-fetch", "/api/fetch"))
     if not is_dynamic_fetch_url and ((not parsed["has_endlist"] and len(parsed["segments"]) < 60) or len(parsed["segments"]) <= 20):
@@ -807,26 +1132,37 @@ async def download_hls_to_mp4(
                     fetcher.sig = old_sig
                     return False
                 fresh_sig = {}
+                fresh_base = fetcher.last_final_url or fresh_pl_url
+                fresh_sig = extract_cf_sig(fresh_base)
+                fresh_host = extract_target_host(fresh_base) if fresh_sig else ""
+                if has_complete_cf_sig(fresh_sig) and fresh_host:
+                    fetcher.set_sig(fresh_sig, fresh_host)
                 if "#EXT-X-STREAM-INF:" in fresh_txt:
-                    fresh_child_url, _ = parse_master_m3u8(fresh_txt, fresh_pl_url, target_quality)
-                    fresh_sig = extract_cf_sig(fresh_child_url)
-                    if fresh_sig:
-                        fetcher.sig = fresh_sig
+                    fresh_child_url, _ = parse_master_m3u8(
+                        fresh_txt, fresh_base, target_quality,
+                        parent_sig=fetcher.sig, parent_host=fetcher.sig_host, start_unix=start_unix,
+                    )
+                    c_sig = extract_cf_sig(fresh_child_url)
+                    if has_complete_cf_sig(c_sig):
+                        fresh_sig = c_sig
+                        fresh_host = extract_target_host(fresh_child_url)
+                        fetcher.set_sig(fresh_sig, fresh_host)
                     fresh_txt = await fetcher.fetch(fresh_child_url, as_text=True, retries=3, timeout_sec=45, stage="hls_refresh")
-                    fresh_parsed = parse_media_m3u8(fresh_txt, fresh_child_url)
+                    fresh_parsed = parse_media_m3u8(fresh_txt, fetcher.last_final_url or fresh_child_url, parent_sig=fetcher.sig, parent_host=fetcher.sig_host)
                 else:
-                    fresh_parsed = parse_media_m3u8(fresh_txt, fresh_pl_url)
+                    fresh_parsed = parse_media_m3u8(fresh_txt, fresh_base, parent_sig=fetcher.sig, parent_host=fetcher.sig_host)
                 fresh_segs = fresh_parsed.get("segments") or []
                 if not fresh_sig and fresh_segs:
                     fresh_sig = extract_cf_sig(fresh_segs[0]["url"])
+                    fresh_host = extract_target_host(fresh_segs[0]["url"]) if fresh_sig else ""
                 if fresh_sig:
-                    fetcher.sig = fresh_sig
+                    fetcher.set_sig(fresh_sig, fresh_host or fetcher.sig_host)
                 if len(fresh_segs) == total:
                     for fs in fresh_segs:
                         seg_url_overrides[fs["idx"]] = fs["url"]
                 elif fresh_sig:
                     for s_item in segs:
-                        seg_url_overrides[s_item["idx"]] = replace_cf_sig(s_item["url"], fresh_sig, start_unix)
+                        seg_url_overrides[s_item["idx"]] = replace_cf_sig(s_item["url"], fresh_sig, start_unix, allowed_host=fetcher.sig_host)
                 else:
                     return False
                 if fresh_sig:
@@ -862,7 +1198,7 @@ async def download_hls_to_mp4(
             try:
                 seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
                 if state["refresh_count"] > 0 and fetcher.sig:
-                    seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
+                    seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix, allowed_host=fetcher.sig_host)
                 if state["refresh_failed"] and state["done"] == 0:
                     raise PipelineError(ErrorDiagnostic(
                         stage="hls_segment", provider=safe_host(seg_u), http_status=403,
@@ -874,12 +1210,12 @@ async def download_hls_to_mp4(
                 try:
                     buf = await fetcher.fetch(seg_u, as_text=False, retries=4, timeout_sec=seg_timeout_sec, stage="hls_segment")
                 except PipelineError as first_err:
-                    if first_err.diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.FORBIDDEN_403, ErrorCategory.AUTH_401):
+                    if first_err.diag.category in (ErrorCategory.MISSING_AUTH_KEY, ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.FORBIDDEN_403, ErrorCategory.AUTH_401):
                         healed = await try_refresh_stale_playlist(first_err)
                         if healed:
                             seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
                             if fetcher.sig:
-                                seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
+                                seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix, allowed_host=fetcher.sig_host)
                             buf = await fetcher.fetch(seg_u, as_text=False, retries=4, timeout_sec=seg_timeout_sec, stage="hls_segment")
                         else:
                             if state["done"] == 0:
@@ -889,7 +1225,7 @@ async def download_hls_to_mp4(
                         raise
 
                 if seg["key"] and seg["key"]["uri"]:
-                    k_uri = replace_cf_sig(seg["key"]["uri"], fetcher.sig, start_unix) if (state["refresh_count"] > 0 and fetcher.sig) else seg["key"]["uri"]
+                    k_uri = replace_cf_sig(seg["key"]["uri"], fetcher.sig, start_unix, allowed_host=fetcher.sig_host) if (state["refresh_count"] > 0 and fetcher.sig) else seg["key"]["uri"]
                     kb = await get_aes_key(k_uri)
                     buf = decrypt_aes128(buf, kb, seg["key"]["iv_hex"], seg["seq"])
 
