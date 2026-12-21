@@ -1,7 +1,7 @@
 export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS, HEAD",
-  "Access-Control-Allow-Headers": "Content-Type, X-Sage-Key, Authorization, Range",
+  "Access-Control-Allow-Headers": "Content-Type, X-Sage-Key, Authorization, Range, X-Job-Id, X-Chunk-Index, X-Byte-Start, X-Byte-End, X-File-Name",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Sage-Cache, X-Sage-Mode",
 };
 
@@ -247,6 +247,11 @@ export async function ensureSchema(db) {
       PRIMARY KEY (job_id, chunk_index)
     )`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_chunk_ckpt_backup ON backup_chunk_checkpoints(backup_id, chunk_index)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS sage_settings (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`),
   ]);
 
   const migrations = [
