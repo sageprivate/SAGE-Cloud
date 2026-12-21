@@ -39,6 +39,37 @@ def make_fake_mp4_bytes(size: int = 24 * 1024) -> bytes:
     return header + bytes(body[: max(0, size - len(header))])
 
 
+def extract_form_fields(form_data) -> dict:
+    """Extract fields and uploaded file payloads from either aiohttp.FormData or a plain dict."""
+    if form_data is None:
+        return {}
+    if isinstance(form_data, dict):
+        return dict(form_data)
+    fields_list = getattr(form_data, "_fields", None)
+    if fields_list is not None:
+        out: dict = {}
+        for entry in fields_list:
+            if not isinstance(entry, tuple) or len(entry) < 3:
+                continue
+            type_options, _headers, value = entry[0], entry[1], entry[2]
+            name = type_options.get("name") if hasattr(type_options, "get") else None
+            if not name:
+                continue
+            if hasattr(value, "_value"):
+                value = value._value
+            elif hasattr(value, "read") and callable(value.read):
+                pos = value.tell() if hasattr(value, "tell") else None
+                raw_val = value.read()
+                if pos is not None and hasattr(value, "seek"):
+                    value.seek(pos)
+                value = raw_val
+            out[name] = value
+            if hasattr(type_options, "get") and type_options.get("filename") is not None:
+                out.setdefault("filename", type_options.get("filename"))
+        return out
+    raise TypeError(f"Unsupported form_data type in test mock: {type(form_data).__name__}")
+
+
 class FakeContent:
     def __init__(self, data: bytes, fail_after_bytes: int | None = None):
         self._data = data
@@ -129,22 +160,7 @@ class MockSageCloudBackend:
     def post(self, url: str, headers=None, json=None, data=None, **kwargs):
         return self._dispatch("POST", url, headers=headers or {}, json_body=json, form_data=data, **kwargs)
 
-    @staticmethod
-    def _form_values(form_data):
-        """Normalize aiohttp.FormData and simple dict payloads for mocked requests."""
-        if isinstance(form_data, dict):
-            return form_data
-        values = {}
-        fields = getattr(form_data, "_fields", None)
-        if fields is not None:
-            for type_options, _headers, value in fields:
-                name = type_options.get("name")
-                if name:
-                    values[name] = value
-        return values
-
     def _dispatch(self, method: str, url: str, headers: dict, json_body=None, form_data=None, **kwargs):
-        form_values = self._form_values(form_data)
         for h in self.route_handlers:
             res = h(method, url, headers, json_body, form_data)
             if res is not None:
@@ -155,7 +171,8 @@ class MockSageCloudBackend:
         qs = parse_qs(parsed.query)
 
         if "api.telegram.org" in parsed.netloc and path.endswith("/sendDocument"):
-            cap = str(form_values.get("caption", ""))
+            fields = extract_form_fields(form_data)
+            cap = str(fields.get("caption", ""))
             parts = cap.split("|")
             c_idx = int(parts[2]) if len(parts) >= 3 else 0
             self.tg_upload_calls.append(c_idx)
@@ -165,8 +182,11 @@ class MockSageCloudBackend:
             if self.fail_tg_on_chunk.get(c_idx, 0) > 0:
                 self.fail_tg_on_chunk[c_idx] -= 1
                 return FakeResponse(503, {"ok": False, "description": "Telegram transient failure"})
+            doc_val = fields.get("document", b"")
+            if isinstance(doc_val, str):
+                doc_val = doc_val.encode("utf-8")
             fid = f"tg_fid_{c_idx}_{len(self.tg_files)}"
-            self.tg_files[fid] = bytes(form_values.get("document", b""))
+            self.tg_files[fid] = bytes(doc_val)
             return FakeResponse(200, {"ok": True, "result": {"message_id": 100 + c_idx, "document": {"file_id": fid}}})
 
         if path.endswith("/g/marya-save"):
@@ -232,212 +252,6 @@ class MockSageCloudBackend:
                 "job_id": jid, "backup_id": bid, "ext_key": ek,
                 "title": json_body.get("title", "Test"), "mode": json_body.get("mode", "chunks_only"),
                 "state": "QUEUED", "sha256": None, "file_size": 0,
-            }
-            self.jobs[jid] = job
-            self.checkpoints[jid] = {}
-            return FakeResponse(200, {"ok": True, "resumed": False, "job": job, "chunks": []})
-
-        m_st = re.match(r"^/api/jobs/([^/]+)/state$", path)
-        if m_st:
-            jid = m_st.group(1)
-            j = self.jobs[jid]
-            j["state"] = json_body["state"]
-            for k in ("sha256", "file_size", "expected_chunks", "duration", "failure_stage", "failure_category", "failure_detail"):
-                if json_body.get(k) is not None:
-                    j[k] = json_body[k]
-            return FakeResponse(200, {"ok": True, "job_id": jid, "state": j["state"]})
-
-        m_ck = re.match(r"^/api/jobs/([^/]+)/chunk$", path)
-        if m_ck:
-            jid = m_ck.group(1)
-            idx = int(json_body["chunk_index"])
-            self.checkpoints.setdefault(jid, {})[idx] = {
-                "chunk_index": idx,
-                "byte_start": json_body["byte_start"],
-                "byte_end": json_body["byte_end"],
-                "expected_size": json_body["expected_size"],
-                "bot_file_id": json_body["bot_file_id"],
-                "msg_id": json_body.get("msg_id"),
-                "chunk_sha256": json_body.get("chunk_sha256"),
-                "status": "UPLOADED",
-            }
-            self.jobs[jid]["state"] = "CHUNKS_PARTIALLY_UPLOADED"
-            return FakeResponse(200, {"ok": True, "chunk_index": idx})
-
-        m_ver = re.match(r"^/api/jobs/([^/]+)/verify$", path)
-        if m_ver:
-            jid = m_ver.group(1)
-            bid = json_body["backup_id"]
-            v = self.videos.get(bid)
-            chks = self.chunks.get(bid, [])
-            ok_m, err_m = sr.validate_chunk_manifest(chks, v["file_size"]) if v else (False, "missing video")
-            pr = json_body.get("probe") or {}
-            if not ok_m or not pr.get("ok") or not pr.get("sizeMatchesChunks"):
-                return FakeResponse(422, {"ok": False, "verified": False, "error": err_m})
-            v["status"] = "VERIFIED"
-            self.jobs[jid]["state"] = "VERIFIED"
-            return FakeResponse(200, {"ok": True, "verified": True, "backup_id": bid})
-
-        if path == "/api/check-hash":
-            return FakeResponse(200, {"ok": True, "exists": False, "video": None})
-
-        if path == "/api/register":
-            if self.fail_d1_register:
-                return FakeResponse(500, {"ok": False, "error": "D1 write error"})
-            bid = json_body["id"]
-            chks = json_body.get("chunks") or []
-            if chks:
-                ok_m, err_m = sr.validate_chunk_manifest(chks, int(json_body["file_size"]))
-                if not ok_m:
-                    return FakeResponse(422, {"ok": False, "error": err_m})
-            self.videos[bid] = {
-                "id": bid, "title": json_body["title"], "file_size": int(json_body["file_size"]),
-                "total_chunks": len(chks), "ext_key": json_body.get("ext_key"),
-                "status": "REGISTERED", "job_id": json_body.get("job_id"),
-            }
-            self.chunks[bid] = list(chks)
-            if json_body.get("job_id") in self.jobs:
-                self.jobs[json_body["job_id"]]["state"] = "D1_REGISTERED"
-            return FakeResponse(200, {"ok": True, "id": bid, "status": "REGISTERED"})
-
-        m_vid = re.match(r"^/v/([^/]+)\.mp4$", path)
-        if m_vid:
-            bid = m_vid.group(1)
-            v = self.videos.get(bid)
-            chks = self.chunks.get(bid, [])
-            if not v or not chks:
-                return FakeResponse(404, "Video not found")
-            if qs.get("probe") == ["1"]:
-                if self.fail_probe:
-                    return FakeResponse(502, {"ok": False, "error": "Probe failed: Telegram delivery unavailable"})
-                for c in chks:
-                    if c["bot_file_id"] in self.tg_missing_file_ids or c["bot_file_id"] not in self.tg_files:
-                        return FakeResponse(502, {"ok": False, "error": f"Telegram getFile failed: missing file_path for {c['bot_file_id']}"})
-                sum_sz = sum(c["chunk_size"] for c in chks)
-                if self.corrupt_chunk_size_on_probe:
-                    sum_sz -= 10
-                ok_m, err_m = sr.validate_chunk_manifest(chks, v["file_size"])
-                all_ok = ok_m and sum_sz == v["file_size"]
-                return FakeResponse(200 if all_ok else 422, {
-                    "ok": all_ok,
-                    "videoId": bid,
-                    "fileSize": v["file_size"],
-                    "sumChunkSizes": sum_sz,
-                    "sizeMatchesChunks": sum_sz == v["file_size"],
-                    "totalChunks": len(chks),
-                    "contiguousChunks": ok_m,
-                    "headValid": True,
-                    "tailCheckOk": True,
-                    "midCheckOk": True,
-                })
-            full_bytes = b"".join(self.tg_files[c["bot_file_id"]] for c in sorted(chks, key=lambda x: x["chunk_index"]))
-            s, e = self._parse_range(headers.get("Range", ""), len(full_bytes))
-            sliced = full_bytes[s : e + 1]
-            return FakeResponse(206 if headers.get("Range") else 200, sliced, headers={"Content-Length": str(len(sliced))})
-
-        return FakeResponse(404, {"ok": False, "error": f"Unhandled mock route: {method} {url}"})
-
-
-class TestSageReliabilitySuite(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="sage_test_")
-        self.recorded_sleeps: list[float] = []
-
-        async def _fast_sleep(sec, *args, **kwargs):
-            self.recorded_sleeps.append(float(sec))
-
-        self._sleep_patcher = umock.patch("asyncio.sleep", side_effect=_fast_sleep)
-        self._sleep_patcher.start()
-
-    def tearDown(self):
-        self._sleep_patcher.stop()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    # 1. Successful direct MP4 download
-    def test_01_direct_mp4_download_success(self):
-        mp4_bytes = make_fake_mp4_bytes(16 * 1024)
-        mock = MockSageCloudBackend()
-
-        def handler(method, url, headers, jb, fd):
-            if "cdn.example/video.mp4" not in url:
-                return None
-            rng = headers.get("Range", "")
-            s, e = mock._parse_range(rng, len(mp4_bytes))
-            if rng:
-                part = mp4_bytes[s : e + 1]
-                return FakeResponse(206, part, headers={
-                    "Content-Range": f"bytes {s}-{e}/{len(mp4_bytes)}",
-                    "Content-Length": str(len(part)),
-                    "Accept-Ranges": "bytes",
-                })
-            return FakeResponse(200, mp4_bytes, headers={"Content-Length": str(len(mp4_bytes)), "Accept-Ranges": "bytes"})
-
-        mock.add_handler(handler)
-        out_path, meta = asyncio.run(
-            smu.download_direct_to_mp4(mock, "https://cdn.example/video.mp4", self.tmp, skip_remux=True, slice_size=4096)
-        )
-        self.assertEqual(os.path.getsize(out_path), len(mp4_bytes))
-        self.assertEqual(open(out_path, "rb").read(), mp4_bytes)
-        self.assertEqual(meta["source_type"], "direct")
-
-    # 2. Direct download interrupted midway (recovers cleanly via Range resume)
-    def test_02_direct_download_interrupted_midway_recovers(self):
-        mp4_bytes = make_fake_mp4_bytes(12 * 1024)
-        mock = MockSageCloudBackend()
-        fail_once = {"hit": False}
-
-        def handler(method, url, headers, jb, fd):
-            if "cdn.example/interrupted.mp4" not in url:
-                return None
-            rng = headers.get("Range", "")
-            s, e = mock._parse_range(rng, len(mp4_bytes))
-            part = mp4_bytes[s : e + 1]
-            if s == 4096 and not fail_once["hit"]:
-                fail_once["hit"] = True
-                return FakeResponse(206, part, headers={"Content-Range": f"bytes {s}-{e}/{len(mp4_bytes)}"}, fail_after_bytes=1024)
-            return FakeResponse(206, part, headers={
-                "Content-Range": f"bytes {s}-{e}/{len(mp4_bytes)}",
-                "Content-Length": str(len(part)),
-                "Accept-Ranges": "bytes",
-            })
-
-        mock.add_handler(handler)
-        out_path, _ = asyncio.run(
-            smu.download_direct_to_mp4(mock, "https://cdn.example/interrupted.mp4", self.tmp, skip_remux=True, slice_size=4096)
-        )
-        self.assertTrue(fail_once["hit"])
-        self.assertEqual(open(out_path, "rb").read(), mp4_bytes)
-
-    # 3. HLS segment returning a temporary 5xx (retries & completes 100%)
-    def test_03_hls_segment_temporary_5xx_recovers(self):
-        mock = MockSageCloudBackend()
-        seg0 = make_fake_mp4_bytes(2048)
-        seg1 = b"\x00" * 64 + b"SEG1_DATA" * 200
-        m3u8 = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10.0,\nseg0.ts\n#EXTINF:10.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
-        seg1_attempts = {"n": 0}
-
-        def handler(method, url, headers, jb, fd):
-            if url.endswith("index.m3u8"):
-                return FakeResponse(200, m3u8, headers={"Content-Length": str(len(m3u8))})
-            if url.endswith("seg0.ts"):
-                return FakeResponse(200, seg0, headers={"Content-Length": str(len(seg0))})
-            if url.endswith("seg1.ts"):
-                seg1_attempts["n"] += 1
-                if seg1_attempts["n"] == 1:
-                    return FakeResponse(503, "Upstream temporarily overloaded")
-                return FakeResponse(200, seg1, headers={"Content-Length": str(len(seg1))})
-            return None
-
-        mock.add_handler(handler)
-        out_path, _, dl_meta = asyncio.run(
-            smu.download_hls_to_mp4(mock, "https://cdn.example/hls/index.m3u8", "480p", self.tmp, skip_remux=True)
-        )
-        self.assertEqual(seg1_attempts["n"], 2)
-        self.assertEqual(dl_meta["segments_ok"], 2)
-        self.assertEqual(dl_meta["segments_total"], 2)
-        self.assertEqual(open(out_path, "rb").read(), seg0 + seg1)
-
-    # 4. HLS URL expiration (refreshes via authorized /g/relay-fetch?nocach256": None, "file_size": 0,
             }
             self.jobs[jid] = job
             self.checkpoints[jid] = {}
