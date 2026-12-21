@@ -1137,10 +1137,11 @@ export async function onRequest(context) {
     const proxyBase = String(body.proxy_base || body.proxyBase || "").trim();
     const clearKeys = String(body.clear_keys || body.clearKeys || "").trim().slice(0, 600);
     const msmCallbackUrl = String(body.msm_callback_url || body.msmCallbackUrl || "").trim();
-    const resumeJobId = String(body.job_id || body.jobId || "").trim().slice(0, 80);
+    let effectiveJobId = String(body.job_id || body.jobId || "").trim().slice(0, 80);
     const forceReupload = body.force === true || String(body.force || "").toLowerCase() === "true";
     const extKey = buildExtKey(batchId, videoId, body.ext_key);
     const dispatchOwner = `dispatch_${randomHex(6)}`;
+    let retriedFromJobId = "";
 
     if (extKey && !forceReupload) {
       const now = Date.now();
@@ -1178,7 +1179,37 @@ export async function onRequest(context) {
           actionsUrl: `https://github.com/${repo}/actions/workflows/sage-uploader.yml`,
         });
       }
+    }
 
+    // Manual Admin /api/dispatch counts as an explicit retry if the lecture's latest job is FAILED_PERMANENT:
+    // preserves the original failed job untouched and creates a linked RETRY_QUEUED job so 1-click upload works immediately!
+    if (extKey && !effectiveJobId) {
+      const activeJob = await env.DB.prepare(
+        `SELECT job_id FROM backup_jobs
+         WHERE ext_key = ? AND state NOT IN ('VERIFIED', 'FAILED_PERMANENT')
+         ORDER BY updated_at DESC LIMIT 1`
+      ).bind(extKey).first();
+      if (activeJob) {
+        effectiveJobId = String(activeJob.job_id || "");
+      } else {
+        const latestJob = await env.DB.prepare(
+          `SELECT * FROM backup_jobs WHERE ext_key = ? ORDER BY updated_at DESC LIMIT 1`
+        ).bind(extKey).first();
+        if (latestJob && latestJob.state === "FAILED_PERMANENT") {
+          const retryRes = await createExplicitRetryJob(latestJob, {
+            titleOverride: title,
+            modeOverride: String(body.mode || "dual").trim().toLowerCase(),
+          });
+          if (retryRes?.job?.job_id) {
+            effectiveJobId = String(retryRes.job.job_id);
+            retriedFromJobId = String(latestJob.job_id);
+          }
+        }
+      }
+    }
+
+    if (extKey && !forceReupload) {
+      const now = Date.now();
       await env.DB.prepare(
         `INSERT INTO upload_locks (lock_key, title, actor, owner_id, job_id, heartbeat_at, expires_at, created_at)
          VALUES (?1, ?2, 'dispatched', ?3, ?4, ?5, ?6, ?5)
@@ -1186,13 +1217,13 @@ export async function onRequest(context) {
            title = excluded.title, actor = 'dispatched', owner_id = excluded.owner_id,
            job_id = excluded.job_id, heartbeat_at = excluded.heartbeat_at, expires_at = excluded.expires_at
          WHERE upload_locks.expires_at <= ?5`
-      ).bind(extKey, title, dispatchOwner, resumeJobId || null, now, now + DISPATCH_LEASE_MS).run();
+      ).bind(extKey, title, dispatchOwner, effectiveJobId || null, now, now + DISPATCH_LEASE_MS).run();
     } else if (extKey && forceReupload) {
       const nowF = Date.now();
       await env.DB.prepare(
         `INSERT OR REPLACE INTO upload_locks (lock_key, title, actor, owner_id, job_id, heartbeat_at, expires_at, created_at)
          VALUES (?, ?, 'dispatched', ?, ?, ?, ?, ?)`
-      ).bind(extKey, title, dispatchOwner, resumeJobId || null, nowF, nowF + DISPATCH_LEASE_MS, nowF).run();
+      ).bind(extKey, title, dispatchOwner, effectiveJobId || null, nowF, nowF + DISPATCH_LEASE_MS, nowF).run();
     }
 
     const ghUrl = `https://api.github.com/repos/${repo}/actions/workflows/sage-uploader.yml/dispatches`;
@@ -1218,7 +1249,7 @@ export async function onRequest(context) {
           proxy_base: proxyBase,
           clear_keys: clearKeys,
           msm_callback_url: msmCallbackUrl,
-          job_id: resumeJobId,
+          job_id: effectiveJobId,
           force_reupload: forceReupload ? "true" : "false",
         },
       }),
@@ -1229,6 +1260,8 @@ export async function onRequest(context) {
         ok: true,
         queued: true,
         ext_key: extKey || null,
+        job_id: effectiveJobId || null,
+        retried_from_job_id: retriedFromJobId || null,
         actionsUrl: `https://github.com/${repo}/actions/workflows/sage-uploader.yml`,
       });
     }
