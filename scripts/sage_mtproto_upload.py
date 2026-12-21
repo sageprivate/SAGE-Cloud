@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """
-S.A.G.E Cloud — World-Best Turbo Upload Engine v4.2 (Guaranteed Full Backup)
-- 100% Cloud Execution on GitHub Actions (0 MB mobile data used)
-- PART A (19 MB Cloudflare Stream Chunks): Direct Telegram Bot API HTTPS upload (~15-30 MB/s!)
-    * ZERO TG_STRING_SESSION needed for chunks_only mode (immune to AuthKeyDuplicatedError!)
-    * ZERO forwardMessage/deleteMessage round-trips — instant bot_file_id in 1 request!
-    * 2x parallel HTTPS uploads with automatic FloodWait (retry_after) pacing
-- PART B (Full 2-Hour Seekable Telegram MP4 up to 2 GB): True Initialized Parallel MTProto Pool
-    * Sends InvokeWithLayerRequest(LAYER, InitConnectionRequest(GetConfigRequest)) on EVERY parallel DC socket
-    * 4 initialized DC TCP sockets x 3 pipelined 512 KB parts -> 15-30+ MB/s (fixes 281 KB/s timeout bug!)
-    * Auto-reconnects on dropped sockets & clear diagnostics if TG_STRING_SESSION was revoked
-- 3-Layer Zero-Duplicate Protection (ext_key + D1 upload_locks claim_dispatch + SHA-256)
+S.A.G.E Cloud — Production-Grade Backup & Disaster Recovery Upload Engine v5.0
+- Centralized HTTP error classification (401/403/404/429/5xx/network/incomplete)
+- Authorized-only source fetching (zero fingerprint spoofing or fake Referer headers)
+- Zero silent HLS/DASH segment skipping + strict FFprobe & duration validation
+- Durable D1 chunk checkpoints & explicit BackupState machine (resumable across restarts)
+- Fail-closed renewable upload leases with ownership-verified release & heartbeat
+- Mandatory end-to-end verification (/v/{id}.mp4?probe=1 + head/tail SHA-256 Range checks)
+  before marking VERIFIED or syncing to MSM Study D1
 """
+
+from __future__ import annotations
 
 import asyncio
 import base64
@@ -24,48 +23,81 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from typing import Any
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
-import aiohttp
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from sage_reliability import (  # noqa: E402
+    BackupJobTracker,
+    BackupState,
+    ErrorCategory,
+    ErrorDiagnostic,
+    LeaseManager,
+    LectureReport,
+    PipelineError,
+    classify_exception,
+    classify_http_error,
+    compute_backoff_delay,
+    new_request_id,
+    parse_retry_after,
+    redact_secrets,
+    safe_host,
+    validate_chunk_manifest,
+    validate_mp4_artifact,
+    validate_response_completeness,
+    verify_remote_backup,
+)
 
 try:
-    from curl_cffi.requests import AsyncSession as CurlAsyncSession
-    HAS_CURL_CFFI = True
-except Exception:
-    CurlAsyncSession = None
-    HAS_CURL_CFFI = False
+    import aiohttp
+except ImportError:
+    aiohttp = None  # type: ignore
+
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from telethon import TelegramClient
-from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
-from telethon.network import MTProtoSender
-from telethon.sessions import MemorySession, StringSession
-from telethon.tl.alltlobjects import LAYER
-from telethon.tl.functions import InitConnectionRequest, InvokeWithLayerRequest
-from telethon.tl.functions.help import GetConfigRequest
-from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
-from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig, PeerChannel
 
-CHUNK_SIZE = 19 * 1024 * 1024         # 19 MB (strictly under Bot API 20 MB getFile limit)
-PART_SIZE = 512 * 1024                # 512 KB (max optimal MTProto part size)
-MTPROTO_CONNECTIONS = 4               # 4 properly initialized parallel DC TCP sockets (15-30 MB/s)
-BOT_CHUNK_CONCURRENCY = 4             # 4 parallel HTTPS Bot API chunk uploads (~10-14s for 300 MB)
-DIRECT_RANGE_SLICE = 4 * 1024 * 1024  # 4 MB Range slices
-DIRECT_RANGE_WORKERS = 6              # Parallel HTTP Range workers
-HLS_BASE_WORKERS = 18                 # Turbo adaptive: 18 -> 8 -> 2 on 403/429
+try:
+    from telethon import TelegramClient
+    from telethon.errors import AuthKeyDuplicatedError, FloodWaitError
+    from telethon.network import MTProtoSender
+    from telethon.sessions import MemorySession, StringSession
+    from telethon.tl.alltlobjects import LAYER
+    from telethon.tl.functions import InitConnectionRequest, InvokeWithLayerRequest
+    from telethon.tl.functions.help import GetConfigRequest
+    from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+    from telethon.tl.types import DocumentAttributeVideo, InputFile, InputFileBig, PeerChannel
+    HAS_TELETHON = True
+except ImportError:
+    TelegramClient = Any  # type: ignore
+    MTProtoSender = Any  # type: ignore
+    AuthKeyDuplicatedError = RuntimeError  # type: ignore
+    FloodWaitError = RuntimeError  # type: ignore
+    HAS_TELETHON = False
 
-UA_POOL = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
-]
+CHUNK_SIZE = 19 * 1024 * 1024
+PART_SIZE = 512 * 1024
+MTPROTO_CONNECTIONS = 4
+BOT_CHUNK_CONCURRENCY = 3
+DIRECT_RANGE_SLICE = 4 * 1024 * 1024
+DIRECT_RANGE_WORKERS = 4
+HLS_BASE_WORKERS = 8
+SAGE_USER_AGENT = "SAGE-Cloud-Backup/5.0"
+
+
+def _make_timeout(total: float, sock_connect: float | None = None, sock_read: float | None = None):
+    if aiohttp is not None:
+        return aiohttp.ClientTimeout(total=total, sock_connect=sock_connect, sock_read=sock_read)
+    return total
 
 
 def log(msg: str):
-    print(msg, flush=True)
+    print(redact_secrets(msg, max_len=900), flush=True)
 
 
 def sanitize_filename(name: str) -> str:
@@ -228,20 +260,12 @@ def resolve_rel_url(base_url: str, rel: str) -> str:
     return unwrap_proxy_url(urljoin(base_url.split("?")[0], clean))
 
 
-TLS_PROFILES = ["chrome131", "chrome124", "safari17_0", "edge101"]
-
-
 class AdaptiveFetcher:
-    """Multi-layer WAF-bypass HLS fetcher:
-    1. Real Browser TLS JA3/JA4 + HTTP/2 Impersonation via curl_cffi (Chrome/Safari/Edge BoringSSL)
-    2. Standard aiohttp fallback (PW Referer + Clean Direct)
-    3. Automatic MSM Study Cloudflare Edge Bridge (POST /g/dl-proxy with X-MSM-Relay-Key — bypasses GitHub Azure IP bans!)
-    4. Optional external proxy_base
-    """
+    """Legitimate, authenticated HTTP fetcher for S.A.G.E Cloud backups."""
 
     def __init__(
         self,
-        session: aiohttp.ClientSession,
+        session: Any,
         sig: dict,
         start_unix: str,
         proxy_base: str = "",
@@ -259,61 +283,18 @@ class AdaptiveFetcher:
         self.preferred_route = ""
         self.throttle_level = 0
         self.pause_until = 0.0
-        self._curl_sessions: dict[str, object] = {}
-
-    def _get_curl_session(self, profile: str):
-        if not HAS_CURL_CFFI or CurlAsyncSession is None:
-            return None
-        sess = self._curl_sessions.get(profile)
-        if sess is None:
-            try:
-                sess = CurlAsyncSession(impersonate=profile, max_clients=32)
-            except Exception:
-                try:
-                    sess = CurlAsyncSession(impersonate="chrome", max_clients=32)
-                except Exception:
-                    return None
-            self._curl_sessions[profile] = sess
-        return sess
 
     async def close(self):
-        for sess in list(self._curl_sessions.values()):
-            try:
-                await sess.close()
-            except Exception:
-                pass
-        self._curl_sessions.clear()
+        return None
 
     def _routes_for_target(self, target_host: str, is_cf_target: bool) -> list[dict]:
-        all_r = []
-        if HAS_CURL_CFFI:
-            if is_cf_target:
-                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
-                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
-            else:
-                # Non-CF CDNs (e.g. /api/fetch disguised chunks) often reject fake cross-site Sec-Fetch headers -> try bare first!
-                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
-                all_r.append({"name": "chrome-tls-sp", "kind": "curl", "referer": "https://pw.studyparcham.in/", "origin": "https://pw.studyparcham.in", "proxy": "", "sec_fetch": True})
-                all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
-                all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
-        else:
-            if is_cf_target:
-                all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
-                all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
-            else:
-                all_r.append({"name": "direct-bare", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
-                all_r.append({"name": "direct-pw", "kind": "aio", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": ""})
-
-        # Cloudflare Edge Bridge via MSM Study (/g/dl-proxy) — bypasses GitHub Actions Azure IP 403/WAF blocks!
+        all_r: list[dict] = [{"name": "direct", "kind": "aio", "proxy": ""}]
         if self.msm_origin and self.relay_key:
             msm_host = urlparse(self.msm_origin).netloc.lower()
             if msm_host and msm_host != target_host:
-                all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
-
+                all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "proxy": ""})
         if self.proxy_base:
-            proxy_entry = {"name": "mumbai-relay", "kind": "aio", "referer": "", "origin": "", "proxy": self.proxy_base}
-            # For non-CloudFront India geo-locked chunks (/api/fetch), hit Mumbai relay FIRST (0ms wasted on USA 403s!)
-            # For CloudFront, keep direct Chrome-TLS first so Vercel quota is NEVER spent on open CloudFront lectures!
+            proxy_entry = {"name": "authorized-proxy", "kind": "aio", "proxy": self.proxy_base}
             if not is_cf_target:
                 all_r.insert(0, proxy_entry)
             else:
@@ -334,16 +315,23 @@ class AdaptiveFetcher:
         target = time.time() + sec
         if target > self.pause_until:
             self.pause_until = target
-            log(f"  [WAF Shield] {reason} — pausing {sec:.1f}s & rotating TLS/Edge route...")
+            log(f"  [Pacing] {reason} — waiting {sec:.1f}s...")
 
-    async def _exec_one(self, r: dict, signed: str, ua: str, attempt: int, as_text: bool, timeout_sec: int, is_relay_target: bool, is_msm_relay_path: bool):
+    async def _exec_one(
+        self,
+        r: dict,
+        signed: str,
+        as_text: bool,
+        timeout_sec: int,
+        is_relay_target: bool,
+        is_msm_relay_path: bool,
+    ) -> tuple[int, Any, Any]:
         kind = r["kind"]
 
-        # Route A: MSM Study Cloudflare Edge Bridge (POST /g/dl-proxy with X-MSM-Relay-Key)
         if kind == "msm_dl_proxy":
             bridge_url = f"{self.msm_origin}/g/dl-proxy"
             headers = {
-                "User-Agent": ua,
+                "User-Agent": SAGE_USER_AGENT,
                 "Accept": "*/*",
                 "Content-Type": "application/json",
                 "X-MSM-Relay-Key": self.relay_key,
@@ -352,46 +340,24 @@ class AdaptiveFetcher:
                 bridge_url,
                 headers=headers,
                 json={"url": signed},
-                timeout=aiohttp.ClientTimeout(total=max(timeout_sec, 45)),
+                timeout=_make_timeout(max(timeout_sec, 45)),
             ) as res:
-                status = res.status
+                status = int(res.status)
                 if status in (200, 206):
-                    # ANTI-DECOY GUARD: Genuine /g/dl-proxy ALWAYS sends X-MSM-Chunk-Ok: 1!
-                    # If missing (e.g. old MSM build serving 200 OK decoy MP4), reject immediately!
                     if res.headers.get("X-MSM-Chunk-Ok") != "1":
-                        return 403, '{"error":"Rejected unverified/decoy response from /g/dl-proxy (deploy MSM Study v48!)"}'
-                    body = (await res.text()) if as_text else (await res.read())
-                    return status, body
-                return status, (await res.text())[:200]
+                        return 403, '{"error":"Rejected unverified response from /g/dl-proxy (missing X-MSM-Chunk-Ok)"}', res.headers
+                    raw = await res.read()
+                    ok_len, len_err = validate_response_completeness(raw, res.headers, status)
+                    if not ok_len:
+                        raise PipelineError(ErrorDiagnostic(
+                            stage="dl_proxy", provider=safe_host(bridge_url), http_status=status,
+                            category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                            retry_delay_sec=1.5, request_id=new_request_id("dlp"), message=len_err,
+                            recommendation="Retry segment download."
+                        ))
+                    return status, (raw.decode("utf-8", errors="replace") if as_text else raw), res.headers
+                return status, (await res.text())[:240], res.headers
 
-        # Route B: Real Chrome/Safari/Edge BoringSSL TLS JA3/JA4 + HTTP/2 Impersonation (curl_cffi)
-        if kind == "curl":
-            profile = TLS_PROFILES[attempt % len(TLS_PROFILES)]
-            csess = self._get_curl_session(profile)
-            if csess is not None:
-                headers = {
-                    "Accept": "*/*",
-                    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-                }
-                if r.get("sec_fetch", True):
-                    headers["Sec-Fetch-Dest"] = "empty"
-                    headers["Sec-Fetch-Mode"] = "cors"
-                    headers["Sec-Fetch-Site"] = "cross-site"
-                if r["referer"]:
-                    headers["Referer"] = r["referer"]
-                    headers["Origin"] = r["origin"]
-                resp = await csess.get(
-                    signed,
-                    headers=headers,
-                    allow_redirects=True,
-                    timeout=timeout_sec,
-                )
-                status = int(resp.status_code)
-                if status in (200, 206):
-                    return status, (resp.text if as_text else bytes(resp.content))
-                return status, (resp.text[:200] if getattr(resp, "text", None) else "")
-
-        # Route C: Standard aiohttp (MSM /g/relay-fetch, Mumbai Vercel PROXY_BASE, or direct fallback)
         use_proxy = bool(r["proxy"]) and not is_relay_target
         req_url = (
             f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
@@ -399,31 +365,44 @@ class AdaptiveFetcher:
             else signed
         )
         req_host = urlparse(req_url).netloc.lower()
-        headers = {"User-Agent": ua, "Accept": "*/*"}
+        headers = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*"}
         if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
-        elif r["referer"]:
-            headers["Referer"] = r["referer"]
-            headers["Origin"] = r["origin"]
 
         async with self.session.get(
             req_url,
             headers=headers,
             allow_redirects=True,
-            timeout=aiohttp.ClientTimeout(total=max(timeout_sec, 45) if use_proxy else timeout_sec),
+            timeout=_make_timeout(max(timeout_sec, 45) if use_proxy else timeout_sec),
         ) as res:
-            status = res.status
+            status = int(res.status)
             if status in (200, 206):
-                return status, (await res.text() if as_text else await res.read())
+                raw = await res.read()
+                ok_len, len_err = validate_response_completeness(raw, res.headers, status)
+                if not ok_len:
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="http_fetch", provider=req_host, http_status=status,
+                        category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                        retry_delay_sec=1.5, request_id=new_request_id("seg"), message=len_err,
+                        recommendation="Re-fetch truncated segment."
+                    ))
+                return status, (raw.decode("utf-8", errors="replace") if as_text else raw), res.headers
             try:
-                err_txt = (await res.text())[:220]
+                err_txt = (await res.text())[:240]
             except Exception:
                 err_txt = ""
-            return status, err_txt
+            return status, err_txt, res.headers
 
-    async def fetch(self, raw_url: str, as_text: bool = False, retries: int = 6, timeout_sec: int = 30):
+    async def fetch(
+        self,
+        raw_url: str,
+        as_text: bool = False,
+        retries: int = 5,
+        timeout_sec: int = 30,
+        stage: str = "http_fetch",
+    ):
         signed = apply_cf_sig(raw_url, self.sig, self.start_unix)
-        last_err = None
+        last_diag: ErrorDiagnostic | None = None
         parsed_t = urlparse(signed)
         target_host = parsed_t.netloc.lower()
         target_path_low = parsed_t.path.lower()
@@ -436,30 +415,19 @@ class AdaptiveFetcher:
         for attempt in range(retries):
             await self._wait_cooldown()
             if self.throttle_level >= 2:
-                await asyncio.sleep(0.22)
+                await asyncio.sleep(0.25)
             elif self.throttle_level == 1:
                 await asyncio.sleep(0.08)
 
-            ua = UA_POOL[attempt % len(UA_POOL)]
-            hit_403 = False
-
             if is_relay_target:
-                route_list = [{"name": "msm-relay", "kind": "aio", "referer": "", "origin": "", "proxy": ""}]
+                route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
             elif is_seg_chunk:
-                seg_routes = []
-                # 1. Direct decoded f-cdn URL via Chrome TLS (zero Cloudflare Worker bandwidth, bypasses pw.studyparcham.in!)
-                if HAS_CURL_CFFI:
-                    seg_routes.append({"name": "seg-direct-bare", "kind": "curl", "url_override": decoded_seg_url, "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
-                    seg_routes.append({"name": "seg-direct-pw", "kind": "curl", "url_override": decoded_seg_url, "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
-                else:
-                    seg_routes.append({"name": "seg-direct-aio", "kind": "aio", "url_override": decoded_seg_url, "referer": "", "origin": "", "proxy": ""})
-                # 2. User's own studyx1.pages.dev /g/relay-fetch?seg=<b64> (replaces pw.studyparcham.in completely!)
+                seg_routes = [{"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""}]
                 if self.msm_origin and self.relay_key:
                     own_seg_url = f"{self.msm_origin}/g/relay-fetch?seg={seg_b64}"
-                    seg_routes.append({"name": "studyx1-seg-relay", "kind": "aio", "url_override": own_seg_url, "send_relay_key": True, "referer": "", "origin": "", "proxy": ""})
-                # 3. Mumbai Relay proxy on decoded f-cdn URL
+                    seg_routes.append({"name": "msm-seg-relay", "kind": "aio", "url_override": own_seg_url, "send_relay_key": True, "proxy": ""})
                 if self.proxy_base:
-                    seg_routes.append({"name": "seg-mumbai-relay", "kind": "aio", "url_override": decoded_seg_url, "referer": "", "origin": "", "proxy": self.proxy_base})
+                    seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
                 if self.preferred_route:
                     pref = [x for x in seg_routes if x["name"] == self.preferred_route]
                     rest = [x for x in seg_routes if x["name"] != self.preferred_route]
@@ -469,57 +437,90 @@ class AdaptiveFetcher:
             else:
                 route_list = self._routes_for_target(target_host, is_cf_target)
 
-            route_diag = []
+            any_retryable = False
+            best_wait = 0.0
+
             for r in route_list:
+                req_id = new_request_id("fch")
+                eff_url = r.get("url_override") or signed
+                eff_msm_flag = is_msm_relay_path or bool(r.get("send_relay_key"))
+                eff_relay_flag = is_relay_target or bool(r.get("send_relay_key"))
+                provider = f"{r['name']}:{safe_host(eff_url)}"
                 try:
-                    eff_url = r.get("url_override") or signed
-                    eff_msm_flag = is_msm_relay_path or bool(r.get("send_relay_key"))
-                    eff_relay_flag = is_relay_target or bool(r.get("send_relay_key"))
-                    status, body = await self._exec_one(
-                        r, eff_url, ua, attempt, as_text, timeout_sec, eff_relay_flag, eff_msm_flag
+                    status, body, headers = await self._exec_one(
+                        r, eff_url, as_text, timeout_sec, eff_relay_flag, eff_msm_flag
                     )
                     if status in (200, 206):
                         if not is_relay_target and self.preferred_route != r["name"]:
                             self.preferred_route = r["name"]
-                            log(f"  [Route Locked ✓] Fast download active via: {r['name']}")
+                            log(f"  [Route Locked] Active route: {r['name']}")
                         return body
-                    if status in (403, 429):
-                        hit_403 = True
-                    err_note = ""
-                    if status >= 400 and isinstance(body, str) and body.lstrip().startswith("{"):
+
+                    exp_sec = get_sig_expiry_sec(self.sig)
+                    sig_expired = bool(status in (401, 403) and exp_sec > 0 and time.time() >= exp_sec - 5)
+                    body_json = None
+                    if isinstance(body, str) and body.lstrip().startswith("{"):
                         try:
-                            je = json.loads(body)
-                            msg_e = str(je.get("error") or je.get("message") or "").strip()
-                            if msg_e:
-                                clean_e = re.sub(r"https?://\S+", "[url]", msg_e)[:70]
-                                err_note = f"[{clean_e}]"
+                            body_json = json.loads(body)
                         except Exception:
-                            pass
-                    route_diag.append(f"{r['name']}:{status}{err_note}")
-                    last_err = RuntimeError(" | ".join(route_diag))
-                    if status in (403, 429, 502, 503, 504):
+                            body_json = None
+
+                    diag = classify_http_error(
+                        stage=stage,
+                        provider=provider,
+                        status=status,
+                        retry_count=attempt,
+                        headers=headers,
+                        body_text=str(body or ""),
+                        body_json=body_json,
+                        sig_expired=sig_expired,
+                        request_id=req_id,
+                    )
+                    last_diag = diag
+                    if diag.category == ErrorCategory.SIGNED_URL_EXPIRED:
+                        raise PipelineError(diag)
+                    if diag.retryable:
+                        any_retryable = True
+                        best_wait = max(best_wait, diag.retry_delay_sec)
+                    if status == 429:
+                        self.throttle_level = min(2, self.throttle_level + 1)
+                        self._trigger_cooldown(diag.retry_delay_sec, diag.format_line())
+                    if status in (403, 429, 500, 502, 503, 504):
                         continue
                     if status in (400, 404, 410) and is_relay_target:
                         break
-                except Exception as e:
-                    route_diag.append(f"{r['name']}:{type(e).__name__}")
-                    last_err = RuntimeError(" | ".join(route_diag))
+                except PipelineError as pe:
+                    last_diag = pe.diag
+                    if pe.diag.category == ErrorCategory.SIGNED_URL_EXPIRED:
+                        raise
+                    if pe.diag.retryable:
+                        any_retryable = True
+                        best_wait = max(best_wait, pe.diag.retry_delay_sec)
+                    continue
+                except Exception as exc:
+                    diag = classify_exception(stage=stage, provider=provider, exc=exc, retry_count=attempt, request_id=req_id)
+                    last_diag = diag
+                    if diag.retryable:
+                        any_retryable = True
+                        best_wait = max(best_wait, diag.retry_delay_sec)
                     continue
 
-            exp_sec = get_sig_expiry_sec(self.sig)
-            if hit_403 and exp_sec > 0 and time.time() > exp_sec:
-                raise RuntimeError(f"CloudFront signature expired mid-download ({last_err})")
+            if not any_retryable or attempt >= retries - 1:
+                break
 
-            if attempt < retries - 1:
-                if hit_403:
-                    self.throttle_level = min(2, self.throttle_level + 1)
-                    wait_s = min(3.0 * (1.5 ** attempt), 18.0)
-                    self._trigger_cooldown(wait_s, f"{last_err} (try {attempt + 1}/{retries}, lvl={self.throttle_level})")
-                    await asyncio.sleep(wait_s)
-                else:
-                    await asyncio.sleep(min(0.8 * (attempt + 1), 4.5))
+            wait_s = best_wait if best_wait > 0 else compute_backoff_delay(attempt, 1.0, 20.0)
+            await asyncio.sleep(wait_s)
 
-        raise last_err or RuntimeError("Failed HLS segment/playlist fetch after retries")
+        if last_diag is not None:
+            raise PipelineError(last_diag)
+        raise PipelineError(ErrorDiagnostic(
+            stage=stage, provider=target_host, http_status=None,
+            category=ErrorCategory.NETWORK_TRANSIENT, retry_count=retries,
+            retryable=True, retry_delay_sec=2.0, request_id=new_request_id("fch"),
+            message="Failed fetch after bounded retries",
+            recommendation="Check upstream reachability and retry."
+        ))
+
 
 def parse_master_m3u8(text: str, base_url: str, target_quality: str) -> tuple[str, str]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -617,7 +618,7 @@ def decrypt_aes128(data: bytes, key_b: bytes, iv_hex: str, seq: int) -> bytes:
 
 
 async def download_hls_to_mp4(
-    session: aiohttp.ClientSession,
+    session: Any,
     url: str,
     target_quality: str,
     work_dir: str,
@@ -628,7 +629,9 @@ async def download_hls_to_mp4(
     batch_id: str = "",
     video_id: str = "",
     subject_id: str = "",
-) -> tuple[str, str]:
+    *,
+    skip_remux: bool = False,
+) -> tuple[str, str, dict]:
     sig = extract_cf_sig(url)
     start_unix = start_hint or extract_start_param(url)
     exp_sec = get_sig_expiry_sec(sig)
@@ -645,20 +648,18 @@ async def download_hls_to_mp4(
             return f"{base_u}{sep}nocache=1"
         if eff_msm and relay_key and batch_id and video_id:
             qp = [("batchId", batch_id), ("videoId", video_id), ("nocache", "1")]
-            if subject_id and subject_id != "ABC":
+            if subject_id and subject_id.upper() != "ABC":
                 qp.append(("subjectId", subject_id))
             return f"{eff_msm}/g/relay-fetch?{urlencode(qp)}"
         return ""
 
-    # PROACTIVE SIGNATURE PRE-REFRESH: If incoming CloudFront token has < 3.5 min left (e.g. 0.2 min!),
-    # mint a brand-new 15-20 min playlist from MSM Study /g/relay-fetch?nocache=1 BEFORE starting!
     if exp_sec > 0:
         rem_min = (exp_sec - time.time()) / 60.0
         log(f"[Info] CloudFront signature remaining: {rem_min:.1f} min")
         if rem_min < 3.5:
             fresh_u = _build_fresh_relay_url()
             if fresh_u:
-                log(f"[Auto-Heal] Signature low ({rem_min:.1f}m) — proactively minting fresh playlist via MSM /g/relay-fetch...")
+                log(f"[Auto-Heal] Signature low ({rem_min:.1f}m) — proactively refreshing playlist via authorized /g/relay-fetch...")
                 url = fresh_u
                 parsed_src = urlparse(url)
                 sig = {}
@@ -666,33 +667,34 @@ async def download_hls_to_mp4(
     is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
     relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
     eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
-    log(f"[TLS Engine] curl_cffi: {'READY ✓' if HAS_CURL_CFFI else 'off'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'} | Mumbai Relay: {'READY ✓' if eff_proxy else 'off'}")
+    log(f"[Fetch Engine] Edge Bridge: {'READY' if (eff_msm and relay_key) else 'off'} | Authorized Proxy: {'READY' if eff_proxy else 'off'}")
+
     fetcher = AdaptiveFetcher(
-        session,
-        sig,
-        start_unix,
-        proxy_base=eff_proxy,
-        relay_host=relay_host,
-        relay_key=relay_key,
-        msm_origin=eff_msm,
+        session, sig, start_unix,
+        proxy_base=eff_proxy, relay_host=relay_host, relay_key=relay_key, msm_origin=eff_msm,
     )
     log("[Step 1/4] Fetching HLS playlist...")
     media_url = url
     pl_timeout = 45 if is_relay_fetch else 30
-    media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=pl_timeout)
+    media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=pl_timeout, stage="hls_playlist")
     if not media_text.lstrip().startswith("#EXTM3U"):
-        raise RuntimeError("URL did not return a valid #EXTM3U playlist")
+        raise PipelineError(ErrorDiagnostic(
+            stage="hls_playlist", provider=safe_host(media_url), http_status=200,
+            category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+            retry_delay_sec=0.0, request_id=new_request_id("m3u"),
+            message="URL did not return a valid #EXTM3U playlist",
+            recommendation="Verify source_url points to a valid HLS playlist."
+        ))
 
     chosen_label = target_quality
     if "#EXT-X-STREAM-INF:" in media_text:
         media_url, chosen_label = parse_master_m3u8(media_text, media_url, target_quality)
         if not fetcher.sig:
             fetcher.sig = extract_cf_sig(media_url)
-        media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=35)
+        media_text = await fetcher.fetch(media_url, as_text=True, retries=4, timeout_sec=35, stage="hls_variant")
 
     parsed = parse_media_m3u8(media_text, media_url)
 
-    # Full-Class Live DVR Window Expander (CloudFront .m3u8 only — never mutate /g/relay-fetch or /api/fetch!)
     is_dynamic_fetch_url = any(k in media_url.lower() for k in ("/g/relay-fetch", "/api/fetch"))
     if not is_dynamic_fetch_url and ((not parsed["has_endlist"] and len(parsed["segments"]) < 60) or len(parsed["segments"]) <= 20):
         log(f"[HLS] Expanding Live DVR window (initial {len(parsed['segments'])} segments)...")
@@ -706,7 +708,7 @@ async def download_hls_to_mp4(
                 fetcher.start_unix = st
                 sep = "&" if "?" in base_no_start else "?"
                 p_url = f"{base_no_start}{sep}start={st}"
-                txt = await fetcher.fetch(p_url, as_text=True, retries=2)
+                txt = await fetcher.fetch(p_url, as_text=True, retries=2, stage="hls_dvr_probe")
                 if "#EXTINF:" not in txt:
                     continue
                 cand = parse_media_m3u8(txt, p_url)
@@ -722,58 +724,85 @@ async def download_hls_to_mp4(
     segs = parsed["segments"]
     total = len(segs)
     if total == 0:
-        raise RuntimeError("HLS playlist mein koi segments nahi mile.")
+        raise PipelineError(ErrorDiagnostic(
+            stage="hls_playlist", provider=safe_host(media_url), http_status=200,
+            category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+            retry_delay_sec=0.0, request_id=new_request_id("m3u"),
+            message="HLS playlist contains 0 segments",
+            recommendation="Verify lecture stream is available before archiving."
+        ))
 
     is_big_chunk_mode = total <= 220 or is_dynamic_fetch_url
     active_workers = min(4 if is_big_chunk_mode else HLS_BASE_WORKERS, total)
     seg_timeout_sec = 65 if is_big_chunk_mode else 30
     log_step = 15 if total <= 220 else 200
     log(
-        f"[Step 2/4] Downloading {total} segments (~{round(parsed['total_dur'] / 60)} min) "
-        f"@ {active_workers}x {'big-chunk' if is_big_chunk_mode else 'adaptive'} (timeout={seg_timeout_sec}s)..."
+        f"[Step 2/4] Downloading ALL {total} mandatory segments (~{round(parsed['total_dur'] / 60)} min) "
+        f"@ {active_workers}x (zero silent skip, timeout={seg_timeout_sec}s)..."
     )
+
     key_cache: dict[str, bytes] = {}
     key_lock = asyncio.Lock()
 
     async def get_aes_key(uri: str) -> bytes:
         async with key_lock:
             if uri not in key_cache:
-                key_cache[uri] = await fetcher.fetch(uri, as_text=False, retries=6, timeout_sec=30)
+                kb = await fetcher.fetch(uri, as_text=False, retries=5, timeout_sec=30, stage="hls_key")
+                if len(kb) != 16:
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="hls_key", provider=safe_host(uri), http_status=200,
+                        category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+                        retry_delay_sec=0.0, request_id=new_request_id("key"),
+                        message=f"Invalid AES-128 key length: {len(kb)} bytes (expected 16)",
+                        recommendation="Verify encryption key URL."
+                    ))
+                key_cache[uri] = kb
             return key_cache[uri]
 
-    init_bytes = await fetcher.fetch(parsed["init_map"], as_text=False, retries=6, timeout_sec=30) if parsed["init_map"] else None
+    init_bytes = await fetcher.fetch(parsed["init_map"], as_text=False, retries=5, timeout_sec=30, stage="hls_init") if parsed["init_map"] else None
 
     seg_dir = os.path.join(work_dir, "segs")
     os.makedirs(seg_dir, exist_ok=True)
     queue: asyncio.Queue = asyncio.Queue()
-    for s in segs:
-        queue.put_nowait(s)
 
-    state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "first_magic": b"", "hash_counts": {}, "refresh_count": 0, "last_refresh_at": 0.0}
+    state = {
+        "done": 0, "bytes": 0, "first_magic": b"", "hash_counts": {},
+        "refresh_count": 0, "last_refresh_at": 0.0, "refresh_failed": False,
+        "fatal_error": None, "failed_segs": [],
+    }
+
+    for s in segs:
+        seg_path = os.path.join(seg_dir, f"{s['idx']:06d}.bin")
+        if os.path.exists(seg_path) and os.path.getsize(seg_path) > 0:
+            sz = os.path.getsize(seg_path)
+            state["done"] += 1
+            state["bytes"] += sz
+            if not state["first_magic"]:
+                with open(seg_path, "rb") as rf:
+                    state["first_magic"] = rf.read(12)
+        else:
+            queue.put_nowait(s)
+
     refresh_lock = asyncio.Lock()
     seg_url_overrides: dict[int, str] = {}
-    max_skips = min(18, max(6, int(total * 0.02)))
 
     async def try_refresh_stale_playlist(reason_err: Exception) -> bool:
         fresh_pl_url = _build_fresh_relay_url()
-        if not fresh_pl_url:
-            return False
-        if state["refresh_count"] >= 3:
+        if not fresh_pl_url or state["refresh_count"] >= 3:
             return False
         async with refresh_lock:
             now_r = time.time()
-            # If another worker just refreshed < 12s ago, reuse the fresh sig/urls immediately!
             if state["refresh_count"] > 0 and (now_r - state["last_refresh_at"]) < 12.0:
                 return bool(seg_url_overrides or fetcher.sig)
             if state["refresh_count"] >= 3:
                 return False
             state["refresh_count"] += 1
             state["last_refresh_at"] = now_r
-            log(f"  [Auto-Heal #{state['refresh_count']}] Segment 403/expiry detected ({str(reason_err)[:100]}) — minting fresh tokens (?nocache=1)...")
+            log(f"  [Auto-Heal #{state['refresh_count']}] Expired URL/403 detected — refreshing playlist via authorized /g/relay-fetch?nocache=1...")
             try:
                 old_sig = fetcher.sig
                 fetcher.sig = {}
-                fresh_txt = await fetcher.fetch(fresh_pl_url, as_text=True, retries=3, timeout_sec=45)
+                fresh_txt = await fetcher.fetch(fresh_pl_url, as_text=True, retries=3, timeout_sec=45, stage="hls_refresh")
                 if not fresh_txt or not fresh_txt.lstrip().startswith("#EXTM3U"):
                     fetcher.sig = old_sig
                     return False
@@ -783,7 +812,7 @@ async def download_hls_to_mp4(
                     fresh_sig = extract_cf_sig(fresh_child_url)
                     if fresh_sig:
                         fetcher.sig = fresh_sig
-                    fresh_txt = await fetcher.fetch(fresh_child_url, as_text=True, retries=3, timeout_sec=45)
+                    fresh_txt = await fetcher.fetch(fresh_child_url, as_text=True, retries=3, timeout_sec=45, stage="hls_refresh")
                     fresh_parsed = parse_media_m3u8(fresh_txt, fresh_child_url)
                 else:
                     fresh_parsed = parse_media_m3u8(fresh_txt, fresh_pl_url)
@@ -792,9 +821,6 @@ async def download_hls_to_mp4(
                     fresh_sig = extract_cf_sig(fresh_segs[0]["url"])
                 if fresh_sig:
                     fetcher.sig = fresh_sig
-                    exp_new = get_sig_expiry_sec(fresh_sig)
-                    if exp_new > 0:
-                        log(f"  [Auto-Heal ✓] Fresh CloudFront signature minted (+{(exp_new - time.time()) / 60:.1f} min)!")
                 if len(fresh_segs) == total:
                     for fs in fresh_segs:
                         seg_url_overrides[fs["idx"]] = fs["url"]
@@ -803,28 +829,28 @@ async def download_hls_to_mp4(
                         seg_url_overrides[s_item["idx"]] = replace_cf_sig(s_item["url"], fresh_sig, start_unix)
                 else:
                     return False
-                # Clear cached AES key only if key URL also carries CloudFront signature
                 if fresh_sig:
                     async with key_lock:
                         key_cache.clear()
                 fetcher.throttle_level = 0
                 fetcher.pause_until = 0.0
-                state["consec_fail"] = 0
-                log(f"  [Auto-Heal ✓] Updated {len(seg_url_overrides)} segment URLs — resuming smoothly without losing progress!")
+                log(f"  [Auto-Heal] Refreshed {len(seg_url_overrides)} segment URLs — resuming from completed segments.")
                 return True
             except Exception as re_err:
-                log(f"  [Auto-Heal] Fresh playlist fetch failed: {re_err}")
-            return False
+                log(f"  [Auto-Heal] Playlist refresh failed: {re_err}")
+                return False
 
     async def worker(wid: int):
         while True:
+            if state["fatal_error"] is not None:
+                return
             if fetcher.throttle_level >= 2 and wid >= (1 if is_big_chunk_mode else 2):
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.4)
                 if queue.empty():
                     break
                 continue
-            if fetcher.throttle_level == 1 and wid >= (2 if is_big_chunk_mode else 6):
-                await asyncio.sleep(0.3)
+            if fetcher.throttle_level == 1 and wid >= (2 if is_big_chunk_mode else 4):
+                await asyncio.sleep(0.2)
                 if queue.empty():
                     break
                 continue
@@ -837,57 +863,75 @@ async def download_hls_to_mp4(
                 seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
                 if state["refresh_count"] > 0 and fetcher.sig:
                     seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
-                # Fast-fail if refresh was already attempted & failed with 0 segments downloaded (zero 5-min hang!)
-                if state.get("refresh_failed") and state["done"] == 0:
-                    raise RuntimeError("Playlist tokens expired & upstream /api/fetch refresh returned 403/unavailable")
+                if state["refresh_failed"] and state["done"] == 0:
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="hls_segment", provider=safe_host(seg_u), http_status=403,
+                        category=ErrorCategory.SIGNED_URL_EXPIRED, retry_count=state["refresh_count"],
+                        retryable=False, retry_delay_sec=0.0, request_id=new_request_id("seg"),
+                        message="Playlist tokens expired and authorized refresh failed",
+                        recommendation="Re-fetch lecture source URL from MSM Study."
+                    ))
                 try:
-                    init_retries = 2 if (is_big_chunk_mode and state["done"] == 0) else (3 if state["refresh_count"] == 0 else 4)
-                    buf = await fetcher.fetch(seg_u, as_text=False, retries=init_retries, timeout_sec=seg_timeout_sec)
-                except Exception as first_seg_err:
-                    err_low = str(first_seg_err).lower()
-                    if ("403" in err_low or "401" in err_low or "expired" in err_low):
-                        healed = await try_refresh_stale_playlist(first_seg_err)
+                    buf = await fetcher.fetch(seg_u, as_text=False, retries=4, timeout_sec=seg_timeout_sec, stage="hls_segment")
+                except PipelineError as first_err:
+                    if first_err.diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.FORBIDDEN_403, ErrorCategory.AUTH_401):
+                        healed = await try_refresh_stale_playlist(first_err)
                         if healed:
                             seg_u = seg_url_overrides.get(seg["idx"], seg["url"])
                             if fetcher.sig:
                                 seg_u = replace_cf_sig(seg_u, fetcher.sig, start_unix)
-                            buf = await fetcher.fetch(seg_u, as_text=False, retries=4, timeout_sec=seg_timeout_sec)
+                            buf = await fetcher.fetch(seg_u, as_text=False, retries=4, timeout_sec=seg_timeout_sec, stage="hls_segment")
                         else:
                             if state["done"] == 0:
                                 state["refresh_failed"] = True
                             raise
                     else:
                         raise
+
                 if seg["key"] and seg["key"]["uri"]:
                     k_uri = replace_cf_sig(seg["key"]["uri"], fetcher.sig, start_unix) if (state["refresh_count"] > 0 and fetcher.sig) else seg["key"]["uri"]
                     kb = await get_aes_key(k_uri)
                     buf = decrypt_aes128(buf, kb, seg["key"]["iv_hex"], seg["seq"])
-                # ANTI-DECOY INTEGRITY GUARD: Real HLS segments NEVER have identical SHA-256 hashes!
+
+                if not buf or len(buf) < 16:
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="hls_segment", provider=safe_host(seg_u), http_status=200,
+                        category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                        retry_delay_sec=1.5, request_id=new_request_id("seg"),
+                        message=f"Segment #{seg['idx']} returned empty/corrupt payload ({len(buf) if buf else 0} bytes)",
+                        recommendation="Retry segment download."
+                    ))
+
                 if len(buf) > 50 * 1024:
                     seg_h = hashlib.sha256(buf[:65536] + buf[-16384:]).hexdigest()[:16]
                     cnt_h = state["hash_counts"].get(seg_h, 0) + 1
                     state["hash_counts"][seg_h] = cnt_h
                     if cnt_h >= 3:
-                        raise RuntimeError(
-                            f"ANTI-DECOY ABORT: {cnt_h} segments returned identical file ({fmt_bytes(len(buf))}) — decoy/placeholder detected, upload cancelled!"
-                        )
-                state["consec_fail"] = 0
+                        raise PipelineError(ErrorDiagnostic(
+                            stage="hls_segment", provider=safe_host(seg_u), http_status=200,
+                            category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+                            retry_delay_sec=0.0, request_id=new_request_id("seg"),
+                            message=f"Integrity abort: {cnt_h} segments returned identical payload ({fmt_bytes(len(buf))})",
+                            recommendation="Source returned repeated placeholder/error file instead of video chunks."
+                        ))
+
+                tmp_p = os.path.join(seg_dir, f"{seg['idx']:06d}.bin.tmp")
+                fin_p = os.path.join(seg_dir, f"{seg['idx']:06d}.bin")
+                with open(tmp_p, "wb") as f:
+                    f.write(buf)
+                os.replace(tmp_p, fin_p)
+
                 state["bytes"] += len(buf)
                 if not state["first_magic"] and len(buf) >= 12:
                     state["first_magic"] = buf[:12]
-                with open(os.path.join(seg_dir, f"{seg['idx']:06d}.bin"), "wb") as f:
-                    f.write(buf)
                 state["done"] += 1
-                if state["done"] % log_step == 0 or (state["done"] + state["skipped"]) == total:
+                if state["done"] % log_step == 0 or state["done"] == total:
                     log(f"  [DL] {state['done']}/{total} ({fmt_bytes(state['bytes'])}, route={fetcher.preferred_route})")
             except Exception as err:
-                if "ANTI-DECOY ABORT" in str(err):
-                    raise
-                state["consec_fail"] += 1
-                state["skipped"] += 1
-                log(f"  [Warn] Segment #{seg['idx']} failed: {err}")
-                if (state["done"] == 0 and state["consec_fail"] >= 4) or state["consec_fail"] >= 8 or state["skipped"] > max_skips:
-                    raise RuntimeError(f"HLS aborted at #{seg['idx']} ({state['done']}/{total} ok, {state['skipped']} failed): {err}")
+                state["failed_segs"].append((seg["idx"], err))
+                if state["fatal_error"] is None:
+                    state["fatal_error"] = err
+                log(f"  [ERROR] Mandatory HLS segment #{seg['idx']} failed (zero-skip policy): {err}")
             finally:
                 queue.task_done()
 
@@ -896,58 +940,87 @@ async def download_hls_to_mp4(
     finally:
         await fetcher.close()
 
+    missing_idxs = []
+    for i in range(total):
+        p = os.path.join(seg_dir, f"{i:06d}.bin")
+        if not os.path.exists(p) or os.path.getsize(p) <= 0:
+            missing_idxs.append(i)
+
+    if state["fatal_error"] is not None or missing_idxs:
+        err = state["fatal_error"]
+        if isinstance(err, PipelineError):
+            raise err
+        raise PipelineError(ErrorDiagnostic(
+            stage="hls_segment", provider=safe_host(media_url), http_status=None,
+            category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+            retry_delay_sec=5.0, request_id=new_request_id("hls"),
+            message=f"Incomplete HLS download: {len(missing_idxs)}/{total} mandatory segments missing (first: {missing_idxs[:5]}): {err}",
+            recommendation="Refusing to remux incomplete MP4; retry job to resume missing segments."
+        ))
+
     mp4_path = os.path.join(work_dir, "final.mp4")
     is_standalone_mp4_segs = (not init_bytes) and (b"ftyp" in state["first_magic"][4:12])
-    log("[Step 3/4] Remuxing seekable MP4 (ffmpeg -c copy -movflags +faststart)...")
 
-    if is_standalone_mp4_segs:
-        # Standalone MP4 chunks (ftyp per segment) -> ffmpeg concat demuxer (clean zero-reencode join!)
-        concat_list = os.path.join(work_dir, "concat.txt")
-        seg_files = []
-        with open(concat_list, "w", encoding="utf-8") as cf:
-            for i in range(total):
-                p = os.path.join(seg_dir, f"{i:06d}.bin")
-                if os.path.exists(p):
-                    seg_files.append(p)
-                    cf.write(f"file '{p}'\n")
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_list, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
-        subprocess.run(cmd, check=True)
-        for p in seg_files:
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-    else:
-        merged_path = os.path.join(work_dir, "merged.mp4" if init_bytes else "merged.ts")
-        with open(merged_path, "wb") as out_f:
+    if skip_remux:
+        with open(mp4_path, "wb") as out_f:
             if init_bytes:
                 out_f.write(init_bytes)
             for i in range(total):
                 p = os.path.join(seg_dir, f"{i:06d}.bin")
-                if os.path.exists(p):
+                with open(p, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+                os.remove(p)
+    else:
+        log("[Step 3/4] Remuxing seekable MP4 (ffmpeg -c copy -movflags +faststart)...")
+        if is_standalone_mp4_segs:
+            concat_list = os.path.join(work_dir, "concat.txt")
+            seg_files = []
+            with open(concat_list, "w", encoding="utf-8") as cf:
+                for i in range(total):
+                    p = os.path.join(seg_dir, f"{i:06d}.bin")
+                    seg_files.append(p)
+                    cf.write(f"file '{p}'\n")
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", concat_list, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
+            subprocess.run(cmd, check=True)
+            for p in seg_files:
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        else:
+            merged_path = os.path.join(work_dir, "merged.mp4" if init_bytes else "merged.ts")
+            with open(merged_path, "wb") as out_f:
+                if init_bytes:
+                    out_f.write(init_bytes)
+                for i in range(total):
+                    p = os.path.join(seg_dir, f"{i:06d}.bin")
                     with open(p, "rb") as in_f:
                         shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
                     os.remove(p)
-        cmd = (
-            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
-            if init_bytes
-            else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
-        )
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
-            subprocess.run(cmd2, check=True)
-        os.remove(merged_path)
-    return mp4_path, chosen_label
+            cmd = (
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
+                if init_bytes
+                else ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", mp4_path]
+            )
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                cmd2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-fflags", "+genpts+discardcorrupt", "-i", merged_path, "-map_metadata", "-1", "-c", "copy", "-movflags", "+faststart", mp4_path]
+                subprocess.run(cmd2, check=True)
+            os.remove(merged_path)
 
+    dl_meta = {
+        "source_type": "hls",
+        "expected_duration_sec": float(parsed.get("total_dur") or 0.0),
+        "segments_ok": state["done"],
+        "segments_total": total,
+        "downloaded_bytes": state["bytes"],
+        "expected_bytes": state["bytes"],
+    }
+    return mp4_path, chosen_label, dl_meta
 
 
 # ============================================================================
-# NATIVE CLEARKEY DASH (.mpd) DOWNLOADER & CENC DECRYPTOR (PWRATNA PARITY!)
-#   - Parses ISO-DASH .mpd (SegmentTemplate SegmentTimeline / duration / SegmentList / BaseURL)
-#   - Downloads video (480p target) + audio (Hindi preferred) in parallel via AdaptiveFetcher (Chrome-TLS)
-#   - Matches exact per-track CENC key from XML default_KID or MP4 `tenc` box
-#   - Decrypts via `ffmpeg -decryption_key <hex>` & muxes into universal seekable +faststart MP4!
+# DASH (.mpd) ENGINE — CENC ClearKey Decryption + Zero-Skip Segment Validation
 # ============================================================================
 def parse_clear_keys(raw) -> dict[str, str]:
     out: dict[str, str] = {}
@@ -1233,7 +1306,7 @@ def _pick_key_for_track(clear_keys: dict[str, str], xml_kid: str, init_bytes: by
 
 
 async def download_dash_to_mp4(
-    session: aiohttp.ClientSession,
+    session: Any,
     url: str,
     target_quality: str,
     work_dir: str,
@@ -1241,7 +1314,7 @@ async def download_dash_to_mp4(
     proxy_base: str = "",
     relay_key: str = "",
     msm_origin: str = "",
-) -> tuple[str, str]:
+) -> tuple[str, str, dict]:
     sig = extract_cf_sig(url)
     clear_keys = parse_clear_keys(clear_keys_raw)
     exp_sec = get_sig_expiry_sec(sig)
@@ -1249,56 +1322,67 @@ async def download_dash_to_mp4(
         log(f"[Info] DASH CloudFront signature remaining: {(exp_sec - time.time()) / 60:.1f} min")
 
     eff_msm = (msm_origin or "").strip().rstrip("/")
-    log(
-        f"[DASH Engine] ClearKeys: {len(clear_keys)} key(s) | "
-        f"Chrome-TLS: {'READY ✓' if HAS_CURL_CFFI else 'fallback'} | "
-        f"Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'}"
-    )
+    log(f"[DASH Engine] ClearKeys: {len(clear_keys)} key(s) | Edge Bridge: {'READY' if (eff_msm and relay_key) else 'off'}")
     fetcher = AdaptiveFetcher(
-        session,
-        sig,
-        "",
-        proxy_base=proxy_base,
-        relay_key=relay_key,
-        msm_origin=eff_msm,
+        session, sig, "",
+        proxy_base=proxy_base, relay_key=relay_key, msm_origin=eff_msm,
     )
+
+    total_segs_all = 0
+    done_segs_all = 0
+    total_bytes_all = 0
+    expected_dur = 0.0
 
     try:
         log("[Step 1/4] Fetching DASH .mpd manifest...")
-        mpd_xml = await fetcher.fetch(url, as_text=True, retries=4, timeout_sec=30)
+        mpd_xml = await fetcher.fetch(url, as_text=True, retries=4, timeout_sec=30, stage="dash_mpd")
         if "<MPD" not in mpd_xml and "<mpd" not in mpd_xml.lower():
-            raise RuntimeError("URL did not return a valid DASH .mpd XML manifest")
+            raise PipelineError(ErrorDiagnostic(
+                stage="dash_mpd", provider=safe_host(url), http_status=200,
+                category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+                retry_delay_sec=0.0, request_id=new_request_id("mpd"),
+                message="URL did not return a valid DASH .mpd XML manifest",
+                recommendation="Verify source_url points to a valid DASH MPD."
+            ))
 
         parsed = parse_dash_mpd(mpd_xml, url, target_quality)
         v_track = parsed["video"]
         a_track = parsed["audio"]
         chosen_label = parsed["label"]
+        expected_dur = float(parsed.get("duration") or 0.0)
         log(
             f"[Step 2/4] DASH tracks ready: Video {chosen_label} ({len(v_track['segments'])} segs)"
             + (f" + Audio ({len(a_track['segments'])} segs)" if a_track else " (muxed)")
-            + f" · ~{round(parsed['duration'] / 60)} min"
+            + f" · ~{round(expected_dur / 60)} min (zero silent skip)"
         )
 
-        async def fetch_track_to_file(track: dict, tag: str) -> tuple[str, bytes | None]:
-            init_b = await fetcher.fetch(track["init_url"], as_text=False, retries=6, timeout_sec=30) if track.get("init_url") else None
+        async def fetch_track_to_file(track: dict, tag: str) -> tuple[str, bytes | None, int, int, int]:
+            init_b = await fetcher.fetch(track["init_url"], as_text=False, retries=5, timeout_sec=30, stage=f"dash_{tag}_init") if track.get("init_url") else None
             segs = track["segments"]
             total = len(segs)
             t_dir = os.path.join(work_dir, f"dash_{tag}")
             os.makedirs(t_dir, exist_ok=True)
             q: asyncio.Queue = asyncio.Queue()
-            for idx, su in enumerate(segs):
-                q.put_nowait((idx, su))
+            state = {"done": 0, "bytes": 0, "hash_counts": {}, "fatal_error": None}
 
-            state = {"done": 0, "skipped": 0, "consec_fail": 0, "bytes": 0, "hash_counts": {}}
-            max_skips = min(15, max(5, int(total * 0.02)))
-            workers_n = min(4 if total <= 220 else HLS_BASE_WORKERS, total)
+            for idx, su in enumerate(segs):
+                seg_p = os.path.join(t_dir, f"{idx:06d}.m4s")
+                if os.path.exists(seg_p) and os.path.getsize(seg_p) > 0:
+                    state["done"] += 1
+                    state["bytes"] += os.path.getsize(seg_p)
+                else:
+                    q.put_nowait((idx, su))
+
+            workers_n = min(4 if total <= 220 else HLS_BASE_WORKERS, max(1, total))
             seg_to = 60 if total <= 220 else 30
             log_step = 25 if total <= 220 else 200
 
             async def worker(wid: int):
                 while True:
+                    if state["fatal_error"] is not None:
+                        return
                     if fetcher.throttle_level >= 2 and wid >= 2:
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(0.4)
                         if q.empty():
                             break
                         continue
@@ -1307,32 +1391,57 @@ async def download_dash_to_mp4(
                     except asyncio.QueueEmpty:
                         break
                     try:
-                        buf = await fetcher.fetch(su, as_text=False, retries=6, timeout_sec=seg_to)
+                        buf = await fetcher.fetch(su, as_text=False, retries=5, timeout_sec=seg_to, stage="dash_segment")
+                        if not buf or len(buf) < 16:
+                            raise PipelineError(ErrorDiagnostic(
+                                stage="dash_segment", provider=safe_host(su), http_status=200,
+                                category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                                retry_delay_sec=1.5, request_id=new_request_id("dsh"),
+                                message=f"DASH-{tag} segment #{idx} returned empty/corrupt payload",
+                                recommendation="Retry DASH track download."
+                            ))
                         if len(buf) > 50 * 1024:
                             seg_h = hashlib.sha256(buf[:65536] + buf[-16384:]).hexdigest()[:16]
                             cnt_h = state["hash_counts"].get(seg_h, 0) + 1
                             state["hash_counts"][seg_h] = cnt_h
                             if cnt_h >= 3:
-                                raise RuntimeError(f"ANTI-DECOY ABORT: {cnt_h} identical {tag} segments ({fmt_bytes(len(buf))})")
-                        state["consec_fail"] = 0
-                        state["bytes"] += len(buf)
-                        with open(os.path.join(t_dir, f"{idx:06d}.m4s"), "wb") as fh:
+                                raise PipelineError(ErrorDiagnostic(
+                                    stage="dash_segment", provider=safe_host(su), http_status=200,
+                                    category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+                                    retry_delay_sec=0.0, request_id=new_request_id("dsh"),
+                                    message=f"Integrity abort: {cnt_h} identical {tag} segments ({fmt_bytes(len(buf))})",
+                                    recommendation="Source returned placeholder/error payload."
+                                ))
+                        tmp_p = os.path.join(t_dir, f"{idx:06d}.m4s.tmp")
+                        fin_p = os.path.join(t_dir, f"{idx:06d}.m4s")
+                        with open(tmp_p, "wb") as fh:
                             fh.write(buf)
+                        os.replace(tmp_p, fin_p)
+                        state["bytes"] += len(buf)
                         state["done"] += 1
-                        if state["done"] % log_step == 0 or (state["done"] + state["skipped"]) == total:
+                        if state["done"] % log_step == 0 or state["done"] == total:
                             log(f"  [DASH-{tag}] {state['done']}/{total} ({fmt_bytes(state['bytes'])}, route={fetcher.preferred_route})")
                     except Exception as err:
-                        if "ANTI-DECOY ABORT" in str(err):
-                            raise
-                        state["consec_fail"] += 1
-                        state["skipped"] += 1
-                        log(f"  [Warn] DASH-{tag} #{idx} failed: {err}")
-                        if (state["done"] == 0 and state["consec_fail"] >= 4) or state["consec_fail"] >= 8 or state["skipped"] > max_skips:
-                            raise RuntimeError(f"DASH-{tag} aborted at #{idx} ({state['done']}/{total} ok): {err}")
+                        if state["fatal_error"] is None:
+                            state["fatal_error"] = err
+                        log(f"  [ERROR] Mandatory DASH-{tag} segment #{idx} failed (zero-skip policy): {err}")
                     finally:
                         q.task_done()
 
             await asyncio.gather(*(worker(i) for i in range(workers_n)))
+
+            missing = [i for i in range(total) if not os.path.exists(os.path.join(t_dir, f"{i:06d}.m4s")) or os.path.getsize(os.path.join(t_dir, f"{i:06d}.m4s")) <= 0]
+            if state["fatal_error"] is not None or missing:
+                err = state["fatal_error"]
+                if isinstance(err, PipelineError):
+                    raise err
+                raise PipelineError(ErrorDiagnostic(
+                    stage="dash_segment", provider=safe_host(url), http_status=None,
+                    category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                    retry_delay_sec=5.0, request_id=new_request_id("dsh"),
+                    message=f"Incomplete DASH-{tag} download: {len(missing)}/{total} segments missing (first: {missing[:5]}): {err}",
+                    recommendation="Refusing to build partial DASH MP4; retry job."
+                ))
 
             enc_path = os.path.join(work_dir, f"enc_{tag}.mp4")
             with open(enc_path, "wb") as out_f:
@@ -1340,14 +1449,22 @@ async def download_dash_to_mp4(
                     out_f.write(init_b)
                 for i in range(total):
                     p = os.path.join(t_dir, f"{i:06d}.m4s")
-                    if os.path.exists(p):
-                        with open(p, "rb") as in_f:
-                            shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
-                        os.remove(p)
-            return enc_path, init_b
+                    with open(p, "rb") as in_f:
+                        shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+                    os.remove(p)
+            return enc_path, init_b, state["done"], total, state["bytes"]
 
-        enc_v_path, init_v = await fetch_track_to_file(v_track, "vid")
-        enc_a_path, init_a = (await fetch_track_to_file(a_track, "aud")) if a_track else ("", None)
+        enc_v_path, init_v, v_ok, v_tot, v_bytes = await fetch_track_to_file(v_track, "vid")
+        done_segs_all += v_ok
+        total_segs_all += v_tot
+        total_bytes_all += v_bytes
+        if a_track:
+            enc_a_path, init_a, a_ok, a_tot, a_bytes = await fetch_track_to_file(a_track, "aud")
+            done_segs_all += a_ok
+            total_segs_all += a_tot
+            total_bytes_all += a_bytes
+        else:
+            enc_a_path, init_a = "", None
     finally:
         await fetcher.close()
 
@@ -1363,10 +1480,16 @@ async def download_dash_to_mp4(
             res = subprocess.run(cmd, capture_output=True, text=True)
             if res.returncode == 0 and os.path.exists(dec_path) and os.path.getsize(dec_path) > 1024:
                 os.remove(enc_path)
-                log(f"  [Decrypt ✓] DASH-{label} decrypted cleanly with ClearKey")
+                log(f"  [Decrypt] DASH-{label} decrypted cleanly with ClearKey")
                 return dec_path
             last_err = (res.stderr or "")[:180]
-        raise RuntimeError(f"FFmpeg ClearKey decryption failed for {label}: {last_err}")
+        raise PipelineError(ErrorDiagnostic(
+            stage="dash_decrypt", provider="ffmpeg", http_status=None,
+            category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+            retry_delay_sec=0.0, request_id=new_request_id("dec"),
+            message=f"FFmpeg ClearKey decryption failed for {label}: {last_err}",
+            recommendation="Verify provided ClearKeys match DASH KID."
+        ))
 
     log("[Step 3/4] Decrypting & muxing seekable MP4 (+faststart)...")
     dec_v_path = decrypt_if_needed(enc_v_path, v_track.get("kid", ""), init_v, "vid")
@@ -1384,13 +1507,27 @@ async def download_dash_to_mp4(
                 os.remove(p)
             except OSError:
                 pass
-    return mp4_path, chosen_label
+    dl_meta = {
+        "source_type": "dash",
+        "expected_duration_sec": expected_dur,
+        "segments_ok": done_segs_all,
+        "segments_total": total_segs_all,
+        "downloaded_bytes": total_bytes_all,
+        "expected_bytes": total_bytes_all,
+    }
+    return mp4_path, chosen_label, dl_meta
 
 
-async def probe_direct_url(session: aiohttp.ClientSession, url: str) -> tuple[int, bool]:
-    headers = {"User-Agent": random.choice(UA_POOL), "Accept": "*/*"}
+async def probe_direct_url(session: Any, url: str) -> tuple[int, bool]:
+    headers = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*"}
     try:
-        async with session.get(url, headers={**headers, "Range": "bytes=0-0"}, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+        async with session.get(url, headers={**headers, "Range": "bytes=0-0"}, allow_redirects=True, timeout=_make_timeout(30)) as resp:
+            if resp.status in (401, 403, 404, 410):
+                diag = classify_http_error(
+                    stage="direct_probe", provider=safe_host(url), status=int(resp.status),
+                    headers=resp.headers, body_text=(await resp.text())[:200],
+                )
+                raise PipelineError(diag)
             cr = resp.headers.get("Content-Range", "")
             m = re.search(r"/(\d+)$", cr.strip())
             if resp.status == 206 and m:
@@ -1399,51 +1536,98 @@ async def probe_direct_url(session: aiohttp.ClientSession, url: str) -> tuple[in
             ar = resp.headers.get("Accept-Ranges", "").lower()
             if cl.isdigit() and int(cl) > 0:
                 return int(cl), (ar == "bytes")
+    except PipelineError:
+        raise
     except Exception:
         pass
     try:
-        async with session.head(url, headers=headers, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+        async with session.head(url, headers=headers, allow_redirects=True, timeout=_make_timeout(20)) as resp:
+            if resp.status in (401, 403, 404, 410):
+                diag = classify_http_error(
+                    stage="direct_probe", provider=safe_host(url), status=int(resp.status),
+                    headers=resp.headers,
+                )
+                raise PipelineError(diag)
             cl = resp.headers.get("Content-Length", "")
             ar = resp.headers.get("Accept-Ranges", "").lower()
             if cl.isdigit() and int(cl) > 0:
                 return int(cl), (ar == "bytes")
+    except PipelineError:
+        raise
     except Exception:
         pass
     return 0, False
 
 
-async def download_direct_to_mp4(session: aiohttp.ClientSession, url: str, work_dir: str) -> str:
+async def download_direct_to_mp4(
+    session: Any,
+    url: str,
+    work_dir: str,
+    *,
+    skip_remux: bool = False,
+    slice_size: int = DIRECT_RANGE_SLICE,
+) -> tuple[str, dict]:
     log("[Step 1/4] Probing direct video URL for size & Range support...")
     total_size, supports_range = await probe_direct_url(session, url)
     raw_path = os.path.join(work_dir, "raw_input.mp4")
     t0 = time.time()
+    provider = safe_host(url)
 
     if supports_range and total_size > 0:
-        total_slices = math.ceil(total_size / DIRECT_RANGE_SLICE)
-        log(f"[Step 2/4] Parallel Range Download: {fmt_bytes(total_size)} ({total_slices} x 4 MB slices @ {DIRECT_RANGE_WORKERS}x)...")
-        with open(raw_path, "wb") as f:
-            f.truncate(total_size)
+        total_slices = math.ceil(total_size / slice_size)
+        slice_dir = os.path.join(work_dir, "slices")
+        os.makedirs(slice_dir, exist_ok=True)
+        log(f"[Step 2/4] Resumable Parallel Range Download: {fmt_bytes(total_size)} ({total_slices} slices @ {DIRECT_RANGE_WORKERS}x)...")
 
         sem = asyncio.Semaphore(DIRECT_RANGE_WORKERS)
-        write_lock = asyncio.Lock()
         prog = {"bytes": 0, "last_pct": -10}
 
         async def fetch_range_slice(slice_idx: int):
-            start = slice_idx * DIRECT_RANGE_SLICE
-            end = min(total_size - 1, start + DIRECT_RANGE_SLICE - 1)
+            start = slice_idx * slice_size
+            end = min(total_size - 1, start + slice_size - 1)
             expected = end - start + 1
+            s_path = os.path.join(slice_dir, f"{slice_idx:06d}.part")
+
+            if os.path.exists(s_path) and os.path.getsize(s_path) == expected:
+                prog["bytes"] += expected
+                return
+
             async with sem:
                 cursor = start
                 collected = bytearray()
+                if os.path.exists(s_path):
+                    existing_b = open(s_path, "rb").read()
+                    if 0 < len(existing_b) < expected:
+                        collected.extend(existing_b)
+                        cursor = start + len(existing_b)
+
                 attempt = 0
+                max_attempts = 6
                 while cursor <= end:
+                    req_id = new_request_id("rng")
                     try:
-                        hdrs = {"User-Agent": random.choice(UA_POOL), "Accept": "*/*", "Range": f"bytes={cursor}-{end}"}
-                        async with session.get(url, headers=hdrs, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=90, sock_read=45)) as resp:
-                            if resp.status not in (200, 206):
-                                raise RuntimeError(f"HTTP {resp.status}")
-                            if resp.status == 200 and cursor > 0:
-                                raise RuntimeError("Server ignored Range header")
+                        hdrs = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*", "Range": f"bytes={cursor}-{end}"}
+                        async with session.get(url, headers=hdrs, allow_redirects=True, timeout=_make_timeout(90, sock_read=45)) as resp:
+                            status = int(resp.status)
+                            if status not in (200, 206):
+                                body_txt = (await resp.text())[:200]
+                                diag = classify_http_error(
+                                    stage="direct_range", provider=provider, status=status,
+                                    retry_count=attempt, headers=resp.headers, body_text=body_txt, request_id=req_id,
+                                )
+                                if not diag.retryable or attempt + 1 >= max_attempts:
+                                    raise PipelineError(diag)
+                                attempt += 1
+                                await asyncio.sleep(diag.retry_delay_sec)
+                                continue
+                            if status == 200 and cursor > 0:
+                                raise PipelineError(ErrorDiagnostic(
+                                    stage="direct_range", provider=provider, http_status=200,
+                                    category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=attempt,
+                                    retryable=False, retry_delay_sec=0.0, request_id=req_id,
+                                    message="Server ignored Range header on mid-file resume",
+                                    recommendation="Retry download without parallel range slicing."
+                                ))
                             got = 0
                             need_now = end - cursor + 1
                             async for chunk in resp.content.iter_chunked(256 * 1024):
@@ -1457,55 +1641,152 @@ async def download_direct_to_mp4(session: aiohttp.ClientSession, url: str, work_
                                 if got >= need_now:
                                     break
                             if got == 0:
-                                raise RuntimeError("Empty stream response")
+                                raise RuntimeError("Empty stream response (premature EOF)")
+                            with open(s_path, "wb") as sf:
+                                sf.write(collected)
                             attempt = 0
+                    except PipelineError:
+                        raise
                     except Exception as e:
+                        diag = classify_exception(stage="direct_range", provider=provider, exc=e, retry_count=attempt, request_id=req_id)
                         attempt += 1
-                        if attempt >= 7:
-                            raise RuntimeError(f"Range slice #{slice_idx} failed: {e}")
-                        await asyncio.sleep(min(12.0, 1.5 * attempt))
+                        if not diag.retryable or attempt >= max_attempts:
+                            raise PipelineError(diag)
+                        await asyncio.sleep(diag.retry_delay_sec)
 
                 if len(collected) != expected:
-                    raise RuntimeError(f"Slice #{slice_idx} mismatch: {len(collected)} != {expected}")
-                async with write_lock:
-                    with open(raw_path, "r+b") as wf:
-                        wf.seek(start)
-                        wf.write(collected)
-                    prog["bytes"] += expected
-                    pct = int((prog["bytes"] / total_size) * 100)
-                    if pct - prog["last_pct"] >= 10 or prog["bytes"] == total_size:
-                        speed = prog["bytes"] / max(0.1, time.time() - t0)
-                        log(f"  [DL] {pct}% ({fmt_bytes(prog['bytes'])} / {fmt_bytes(total_size)} · {fmt_bytes(speed)}/s)")
-                        prog["last_pct"] = pct
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="direct_range", provider=provider, http_status=206,
+                        category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=attempt,
+                        retryable=True, retry_delay_sec=2.0, request_id=new_request_id("rng"),
+                        message=f"Slice #{slice_idx} byte mismatch: {len(collected)} != {expected}",
+                        recommendation="Re-fetch slice."
+                    ))
+                with open(s_path, "wb") as sf:
+                    sf.write(collected)
+                prog["bytes"] += expected
+                pct = int((prog["bytes"] / total_size) * 100)
+                if pct - prog["last_pct"] >= 10 or prog["bytes"] == total_size:
+                    speed = prog["bytes"] / max(0.1, time.time() - t0)
+                    log(f"  [DL] {pct}% ({fmt_bytes(prog['bytes'])} / {fmt_bytes(total_size)} · {fmt_bytes(speed)}/s)")
+                    prog["last_pct"] = pct
 
         await asyncio.gather(*(fetch_range_slice(i) for i in range(total_slices)))
-        if os.path.getsize(raw_path) != total_size:
-            raise RuntimeError("Incomplete Range download")
+
+        with open(raw_path, "wb") as out_f:
+            for i in range(total_slices):
+                s_path = os.path.join(slice_dir, f"{i:06d}.part")
+                if not os.path.exists(s_path):
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="direct_assemble", provider=provider, http_status=None,
+                        category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                        retry_delay_sec=2.0, request_id=new_request_id("asm"),
+                        message=f"Missing range slice #{i} during assembly",
+                        recommendation="Retry direct download."
+                    ))
+                with open(s_path, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+                os.remove(s_path)
+
+        actual_size = os.path.getsize(raw_path)
+        if actual_size != total_size:
+            raise PipelineError(ErrorDiagnostic(
+                stage="direct_assemble", provider=provider, http_status=None,
+                category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=True,
+                retry_delay_sec=2.0, request_id=new_request_id("asm"),
+                message=f"Incomplete Range download: {actual_size} != {total_size}",
+                recommendation="Retry direct download."
+            ))
     else:
-        log("[Step 2/4] Streaming direct video...")
+        log("[Step 2/4] Streaming direct video with completeness validation...")
         downloaded = 0
         expected_cl = total_size
-        async with session.get(url, headers={"User-Agent": random.choice(UA_POOL)}, timeout=aiohttp.ClientTimeout(total=1800)) as resp:
-            resp.raise_for_status()
-            if not expected_cl and resp.headers.get("Content-Length", "").isdigit():
-                expected_cl = int(resp.headers["Content-Length"])
-            with open(raw_path, "wb") as f:
-                async for chunk in resp.content.iter_chunked(1024 * 1024):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-        if expected_cl and downloaded < expected_cl:
-            raise RuntimeError(f"Direct stream cut off early: {fmt_bytes(downloaded)} < {fmt_bytes(expected_cl)}")
+        max_attempts = 4
+        for attempt in range(max_attempts):
+            req_id = new_request_id("dir")
+            try:
+                hdrs = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*"}
+                mode_open = "wb"
+                if downloaded > 0 and supports_range:
+                    hdrs["Range"] = f"bytes={downloaded}-"
+                    mode_open = "ab"
+                else:
+                    downloaded = 0
+                async with session.get(url, headers=hdrs, allow_redirects=True, timeout=_make_timeout(1800, sock_read=60)) as resp:
+                    status = int(resp.status)
+                    if status not in (200, 206):
+                        diag = classify_http_error(
+                            stage="direct_stream", provider=provider, status=status,
+                            retry_count=attempt, headers=resp.headers, body_text=(await resp.text())[:200], request_id=req_id,
+                        )
+                        if not diag.retryable or attempt + 1 >= max_attempts:
+                            raise PipelineError(diag)
+                        await asyncio.sleep(diag.retry_delay_sec)
+                        continue
+                    if status == 200:
+                        downloaded = 0
+                        mode_open = "wb"
+                        if resp.headers.get("Content-Length", "").isdigit():
+                            expected_cl = int(resp.headers["Content-Length"])
+                    with open(raw_path, mode_open) as f:
+                        async for chunk in resp.content.iter_chunked(1024 * 1024):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                if expected_cl and downloaded != expected_cl:
+                    diag = ErrorDiagnostic(
+                        stage="direct_stream", provider=provider, http_status=200,
+                        category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=attempt,
+                        retryable=True, retry_delay_sec=compute_backoff_delay(attempt, 1.5, 15.0),
+                        request_id=req_id,
+                        message=f"Direct stream cut off early: {downloaded} != expected {expected_cl}",
+                        recommendation="Retry download to recover full file."
+                    )
+                    if attempt + 1 >= max_attempts:
+                        raise PipelineError(diag)
+                    await asyncio.sleep(diag.retry_delay_sec)
+                    continue
+                break
+            except PipelineError:
+                raise
+            except Exception as exc:
+                diag = classify_exception(stage="direct_stream", provider=provider, exc=exc, retry_count=attempt, request_id=req_id)
+                if not diag.retryable or attempt + 1 >= max_attempts:
+                    raise PipelineError(diag)
+                await asyncio.sleep(diag.retry_delay_sec)
 
-    log("[Step 3/4] Optimizing seekable MP4 (+faststart)...")
-    mp4_path = os.path.join(work_dir, "final.mp4")
-    res = subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", raw_path, "-c", "copy", "-movflags", "+faststart", mp4_path],
-        capture_output=True,
-    )
-    if res.returncode == 0 and os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
-        os.remove(raw_path)
-        return mp4_path
-    return raw_path
+        actual_size = os.path.getsize(raw_path) if os.path.exists(raw_path) else 0
+        if actual_size <= 0 or (expected_cl and actual_size != expected_cl):
+            raise PipelineError(ErrorDiagnostic(
+                stage="direct_stream", provider=provider, http_status=None,
+                category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=max_attempts,
+                retryable=True, retry_delay_sec=5.0, request_id=new_request_id("dir"),
+                message=f"Direct download incomplete: {actual_size} bytes (expected {expected_cl})",
+                recommendation="Retry job."
+            ))
+
+    out_path = raw_path
+    if not skip_remux:
+        log("[Step 3/4] Optimizing seekable MP4 (+faststart)...")
+        mp4_path = os.path.join(work_dir, "final.mp4")
+        res = subprocess.run(
+            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", raw_path, "-c", "copy", "-movflags", "+faststart", mp4_path],
+            capture_output=True,
+        )
+        if res.returncode == 0 and os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
+            os.remove(raw_path)
+            out_path = mp4_path
+
+    dl_meta = {
+        "source_type": "direct",
+        "expected_duration_sec": 0.0,
+        "segments_ok": 1,
+        "segments_total": 1,
+        "downloaded_bytes": os.path.getsize(out_path),
+        "expected_bytes": total_size or os.path.getsize(out_path),
+    }
+    return out_path, dl_meta
 
 
 def probe_video_and_thumb(mp4_path: str, work_dir: str) -> tuple[int, int, int, str | None]:
@@ -1551,94 +1832,178 @@ def compute_sha256(path: str) -> str:
 #   - ZERO TG_STRING_SESSION usage, ZERO forwardMessage/deleteMessage!
 # ============================================================================
 async def upload_chunks_via_bot_api(
-    http: aiohttp.ClientSession,
+    http: Any,
     bot_token: str,
     chunk_channel: str,
     mp4_path: str,
     file_size: int,
     sage_id: str,
-) -> list[dict]:
-    total_chunks = math.ceil(file_size / CHUNK_SIZE)
+    *,
+    job_tracker: BackupJobTracker | None = None,
+    reusable_chunks: dict[int, dict] | None = None,
+    chunk_size: int = CHUNK_SIZE,
+    lease_mgr: LeaseManager | None = None,
+) -> tuple[list[dict], int]:
+    total_chunks = math.ceil(file_size / chunk_size)
     base_url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-    log(f"[Chunks-Turbo] Uploading {total_chunks} x 19 MB chunks via Direct Bot API HTTPS ({BOT_CHUNK_CONCURRENCY}x workers)...")
+    reusable = dict(reusable_chunks or {})
+    reused_count = len(reusable)
+    log(
+        f"[Chunks] Preparing {total_chunks} chunks ({fmt_bytes(file_size)}) via Telegram Bot API "
+        f"({BOT_CHUNK_CONCURRENCY}x workers, reusing {reused_count} verified checkpoints)..."
+    )
 
     sem = asyncio.Semaphore(BOT_CHUNK_CONCURRENCY)
     flood_until = {"ts": 0.0}
     results: list[dict | None] = [None] * total_chunks
+    for idx, ck in reusable.items():
+        if 0 <= idx < total_chunks:
+            results[idx] = {
+                "chunk_index": idx,
+                "bot_file_id": ck["bot_file_id"],
+                "msg_id": ck.get("msg_id"),
+                "byte_start": ck["byte_start"],
+                "byte_end": ck["byte_end"],
+                "chunk_size": ck["chunk_size"],
+                "chunk_sha256": ck.get("chunk_sha256"),
+            }
+
     t_all = time.time()
 
     async def upload_one(idx: int):
-        byte_start = idx * CHUNK_SIZE
-        c_len = min(CHUNK_SIZE, file_size - byte_start)
+        if results[idx] is not None:
+            return
+        byte_start = idx * chunk_size
+        c_len = min(chunk_size, file_size - byte_start)
         byte_end = byte_start + c_len - 1
         cname = f"{sage_id}_part_{idx:04d}.bin"
         caption = f"SAGE|{sage_id}|{idx}|{total_chunks}|{c_len}"
 
         async with sem:
-            # Read chunk bytes only while slot is active (keeps RAM <= 40 MB)
+            if lease_mgr is not None and lease_mgr.lease_lost:
+                raise PipelineError(ErrorDiagnostic(
+                    stage="chunk_upload", provider="sage_d1", http_status=409,
+                    category=ErrorCategory.LOCK_CONFLICT, retry_count=0, retryable=True,
+                    retry_delay_sec=5.0, request_id=new_request_id("lck"),
+                    message="Upload lease lost during chunk upload — aborting to prevent duplicate write.",
+                    recommendation="Let owning worker complete or re-run after lease expiry."
+                ))
+
             with open(mp4_path, "rb") as fh:
                 fh.seek(byte_start)
                 data = fh.read(c_len)
+            if len(data) != c_len:
+                raise PipelineError(ErrorDiagnostic(
+                    stage="chunk_upload", provider="local_disk", http_status=None,
+                    category=ErrorCategory.INCOMPLETE_RESPONSE, retry_count=0, retryable=False,
+                    retry_delay_sec=0.0, request_id=new_request_id("chk"),
+                    message=f"Local read mismatch on chunk {idx}: {len(data)} != {c_len}",
+                    recommendation="Verify disk space and MP4 integrity."
+                ))
+            chunk_sha = hashlib.sha256(data).hexdigest()
 
             t_ch = time.time()
-            for attempt in range(8):
+            max_attempts = 8
+            for attempt in range(max_attempts):
                 now = time.time()
                 if flood_until["ts"] > now:
                     await asyncio.sleep(flood_until["ts"] - now)
 
-                form = aiohttp.FormData()
-                form.add_field("chat_id", str(int(chunk_channel)))
-                form.add_field("caption", caption)
-                form.add_field("disable_notification", "true")
-                form.add_field("document", data, filename=cname, content_type="application/octet-stream")
+                if aiohttp is not None:
+                    form = aiohttp.FormData()
+                    form.add_field("chat_id", str(int(chunk_channel)))
+                    form.add_field("caption", caption)
+                    form.add_field("disable_notification", "true")
+                    form.add_field("document", data, filename=cname, content_type="application/octet-stream")
+                else:
+                    form = {
+                        "chat_id": str(int(chunk_channel)),
+                        "caption": caption,
+                        "disable_notification": "true",
+                        "document": data,
+                        "filename": cname,
+                    }
 
+                req_id = new_request_id(f"c{idx}")
                 try:
                     async with http.post(
                         base_url,
                         data=form,
-                        timeout=aiohttp.ClientTimeout(total=120, sock_read=60),
+                        timeout=_make_timeout(120, sock_read=60),
                     ) as resp:
-                        jd = await resp.json(content_type=None)
+                        raw_txt = await resp.text()
+                        try:
+                            jd = json.loads(raw_txt) if raw_txt else {}
+                        except Exception:
+                            jd = {}
+
                         if resp.status == 200 and jd.get("ok"):
-                            res_msg = jd["result"]
+                            res_msg = jd.get("result") or {}
                             doc = res_msg.get("document") or {}
-                            fid = doc.get("file_id")
+                            fid = str(doc.get("file_id") or "").strip()
                             if not fid:
-                                raise RuntimeError("Bot sendDocument returned no document.file_id")
-                            results[idx] = {
+                                raise PipelineError(ErrorDiagnostic(
+                                    stage="chunk_upload", provider="api.telegram.org", http_status=200,
+                                    category=ErrorCategory.TELEGRAM_ERROR, retry_count=attempt,
+                                    retry_delay_sec=2.0, request_id=req_id,
+                                    message="Telegram sendDocument returned ok=true without document.file_id",
+                                    recommendation="Retry chunk upload."
+                                ))
+                            meta = {
                                 "chunk_index": idx,
                                 "bot_file_id": fid,
-                                "msg_id": res_msg["message_id"],
+                                "msg_id": res_msg.get("message_id"),
                                 "byte_start": byte_start,
                                 "byte_end": byte_end,
                                 "chunk_size": c_len,
+                                "chunk_sha256": chunk_sha,
                             }
+                            if job_tracker is not None:
+                                await job_tracker.record_chunk(meta)
+                            results[idx] = meta
                             spd = c_len / max(0.1, time.time() - t_ch)
-                            log(f"  [Chunk {idx + 1}/{total_chunks}] Bot-HTTPS OK ({fmt_bytes(c_len)} · {fmt_bytes(spd)}/s)")
-                            # Small pacing gap to stay smoothly inside Telegram channel msg/min window
-                            await asyncio.sleep(0.25)
+                            log(f"  [Chunk {idx + 1}/{total_chunks}] Uploaded & Checkpointed ({fmt_bytes(c_len)} · {fmt_bytes(spd)}/s)")
+                            await asyncio.sleep(0.05)
                             return
 
                         retry_after = (jd.get("parameters") or {}).get("retry_after")
                         if resp.status == 429 or retry_after:
-                            wait_s = int(retry_after or 5) + 2
+                            wait_s = parse_retry_after(resp.headers, jd, default_sec=6.0, max_sec=120.0)
                             flood_until["ts"] = max(flood_until["ts"], time.time() + wait_s)
-                            log(f"  [Bot FloodWait] Chunk {idx + 1} sleeping {wait_s}s...")
+                            log(f"  [Bot FloodWait] Chunk {idx + 1}/{total_chunks} pausing {wait_s:.1f}s (coordinated)...")
                             await asyncio.sleep(wait_s)
                             continue
 
-                        if attempt == 7:
-                            raise RuntimeError(f"Bot sendDocument failed (HTTP {resp.status}): {str(jd)[:200]}")
-                        await asyncio.sleep(min(8.0, 1.5 * (attempt + 1)))
-                except Exception as e:
-                    if attempt == 7:
-                        raise RuntimeError(f"Chunk {idx + 1}/{total_chunks} failed: {e}")
-                    await asyncio.sleep(min(8.0, 1.5 * (attempt + 1)))
+                        diag = classify_http_error(
+                            stage="chunk_upload", provider="api.telegram.org", status=int(resp.status),
+                            retry_count=attempt, headers=resp.headers, body_text=raw_txt, body_json=jd, request_id=req_id,
+                        )
+                        if not diag.retryable or attempt + 1 >= max_attempts:
+                            raise PipelineError(diag)
+                        await asyncio.sleep(diag.retry_delay_sec)
+                except PipelineError:
+                    raise
+                except Exception as exc:
+                    diag = classify_exception(stage="chunk_upload", provider="api.telegram.org", exc=exc, retry_count=attempt, request_id=req_id)
+                    if not diag.retryable or attempt + 1 >= max_attempts:
+                        raise PipelineError(diag)
+                    await asyncio.sleep(diag.retry_delay_sec)
 
     await asyncio.gather(*(upload_one(i) for i in range(total_chunks)))
+    final_chunks = [r for r in results if r is not None]
+    ok_manifest, manifest_err = validate_chunk_manifest(final_chunks, file_size)
+    if not ok_manifest or len(final_chunks) != total_chunks:
+        raise PipelineError(ErrorDiagnostic(
+            stage="chunk_validate", provider="sage_cloud", http_status=None,
+            category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=True,
+            retry_delay_sec=2.0, request_id=new_request_id("chk"),
+            message=f"Chunk upload validation failed ({len(final_chunks)}/{total_chunks}): {manifest_err}",
+            recommendation="Re-run job to upload missing chunks from durable checkpoints."
+        ))
+
     total_spd = file_size / max(0.1, time.time() - t_all)
-    log(f"[Chunks-Turbo] All {total_chunks} chunks uploaded in {time.time() - t_all:.1f}s ({fmt_bytes(total_spd)}/s avg) ✓")
-    return [r for r in results if r is not None]
+    log(f"[Chunks] All {total_chunks} chunks ready ({reused_count} reused) in {time.time() - t_all:.1f}s ({fmt_bytes(total_spd)}/s) ✓")
+    return final_chunks, reused_count
 
 
 # ============================================================================
@@ -1954,11 +2319,45 @@ async def sync_msm_d1(
     return False
 
 
+def build_authorized_relay_url(
+    source_url: str,
+    *,
+    msm_origin: str,
+    msm_relay_key: str,
+    ext_batch_id: str = "",
+    ext_video_id: str = "",
+    subject_id: str = "",
+) -> str:
+    """Route /api/fetch or /g/relay-fetch through authorized MSM_ORIGIN/g/relay-fetch without injecting bogus subjectId=ABC."""
+    if not (msm_origin and msm_relay_key):
+        return source_url
+    low = source_url.lower()
+    if "/api/fetch" not in low and "/g/relay-fetch" not in low:
+        return source_url
+    p_raw = urlparse(source_url)
+    rq = parse_qs(p_raw.query, keep_blank_values=False)
+    if ext_batch_id and not rq.get("batchId"):
+        rq["batchId"] = [ext_batch_id]
+    if ext_video_id and not rq.get("videoId"):
+        rq["videoId"] = [ext_video_id]
+    cur_sub = (rq.get("subjectId") or [""])[0].strip()
+    if cur_sub.upper() == "ABC":
+        rq.pop("subjectId", None)
+    if subject_id and subject_id.strip().upper() != "ABC" and not rq.get("subjectId"):
+        rq["subjectId"] = [subject_id.strip()]
+    clean_pairs = [(k, vals[0]) for k, vals in rq.items() if vals and str(vals[0]).strip()]
+    clean_qs = urlencode(clean_pairs)
+    return f"{msm_origin.rstrip('/')}/g/relay-fetch?{clean_qs}"
+
+
 async def run_upload_job(
     cfg: dict,
-    http: aiohttp.ClientSession | None = None,
-    shared_client: TelegramClient | None = None,
-    shared_pool: ParallelMTProtoPool | None = None,
+    http: Any | None = None,
+    shared_client: Any | None = None,
+    shared_pool: Any | None = None,
+    *,
+    probe_fn=None,
+    skip_direct_remux: bool = False,
 ) -> dict:
     t_start = time.time()
     api_id = int(cfg.get("api_id") or 0)
@@ -1977,6 +2376,7 @@ async def run_upload_job(
     quality = (cfg.get("quality") or "480p").strip()
     ext_batch_id = (cfg.get("batch_id") or "").strip()
     ext_video_id = (cfg.get("video_id") or "").strip()
+    subject_id = (cfg.get("subject_id") or "").strip()
     extra_ids = (cfg.get("extra_ids") or "").strip()
     proxy_base = (cfg.get("proxy_base") or os.environ.get("PROXY_BASE") or "").strip().rstrip("/")
     clear_keys_raw = cfg.get("clear_keys") or ""
@@ -1984,70 +2384,110 @@ async def run_upload_job(
     msm_callback = (cfg.get("msm_callback_url") or "").strip()
     existing_stream_url = (cfg.get("existing_stream_url") or "").strip()
     force_reupload = str(cfg.get("force_reupload") or "").strip().lower() in ("1", "true", "yes")
+    req_job_id = (cfg.get("job_id") or "").strip()
+    run_id = (cfg.get("run_id") or os.environ.get("GITHUB_RUN_ID") or "").strip()
     ext_key = build_ext_key(ext_batch_id, ext_video_id)
-    if force_reupload:
-        log(f"[Force Re-Backup] Overwrite mode active for '{title}' — bypassing duplicate locks ✓")
+
+    report = LectureReport(
+        title=title,
+        ext_id_masked=mask_id(ext_key or ext_video_id or title),
+    )
 
     own_http = http is None
     if own_http:
+        if aiohttp is None:
+            raise RuntimeError("aiohttp is required when no HTTP session is injected.")
         connector = aiohttp.TCPConnector(limit=32, ttl_dns_cache=300)
         http = aiohttp.ClientSession(connector=connector)
 
-    lock_acquired = False
+    lease_mgr: LeaseManager | None = None
+    tracker = BackupJobTracker(http, sage_url, sage_key)
     work_dir = tempfile.mkdtemp(prefix="sage_cloud_")
     try:
-        # --- LAYER 1 & 2 ZERO-DUPLICATE GUARD ---
         if ext_key and sage_url and sage_key:
-            try:
-                async with http.post(
-                    f"{sage_url}/api/lock/acquire",
-                    headers={"X-Sage-Key": sage_key, "Content-Type": "application/json"},
-                    json={"lock_key": ext_key, "title": title, "claim_dispatch": True, "force": force_reupload},
-                    timeout=aiohttp.ClientTimeout(total=15),
-                ) as lr:
-                    ld = await lr.json(content_type=None)
-                    if ld.get("alreadyUploaded") and ld.get("urls", {}).get("stream"):
-                        v_rec = ld.get("video") or {}
-                        has_full_tg = bool(v_rec.get("full_msg_id"))
-                        if mode == "chunks_only" or has_full_tg:
-                            s_url = ld["urls"]["stream"]
-                            d_url = ld["urls"].get("download") or f"{s_url}?dl=1"
-                            f_sz = int(v_rec.get("file_size") or 0)
-                            log(f"[Dedup-ZeroReupload] '{title}' already complete in S.A.G.E Cloud (TG #{v_rec.get('full_msg_id')})! Reusing ✓")
-                            synced = await sync_msm_d1(
-                                http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
-                                title, s_url, d_url, f_sz, quality,
-                                full_msg_id=v_rec.get("full_msg_id"),
-                                full_channel_id=str(v_rec.get("full_channel_id") or full_channel or "")
-                            )
-                            return {"status": "reused", "stream_url": s_url, "download_url": d_url, "full_msg_id": v_rec.get("full_msg_id"), "msm_synced": synced}
-                        log(f"[Full-TG Repair] '{title}' has web chunks but MISSING Full 2-Hr TG Video — proceeding to upload Full TG Video ✓")
-                        existing_stream_url = existing_stream_url or ld["urls"]["stream"]
-                        mode = "full_only"
-                    if ld.get("inProgress"):
-                        log(f"[Lock-Skip] '{title}' is already uploading in another worker. Skipping duplicate!")
-                        return {"status": "skipped_in_progress"}
-                    if ld.get("acquired"):
-                        lock_acquired = True
-            except Exception as e:
-                log(f"[Warn] Lock check skipped ({e}); continuing safely...")
+            lease_mgr = LeaseManager(
+                http=http,
+                sage_url=sage_url,
+                sage_key=sage_key,
+                lock_key=ext_key,
+                title=title,
+                job_id=req_job_id,
+                lease_ms=int(cfg.get("lease_ms") or 10 * 60 * 1000),
+                heartbeat_sec=float(cfg.get("heartbeat_sec") or 180.0),
+            )
+            ld = await lease_mgr.acquire(claim_dispatch=True, force=force_reupload)
+            if ld.get("alreadyUploaded") and ld.get("urls", {}).get("stream"):
+                v_rec = ld.get("video") or {}
+                has_full_tg = bool(v_rec.get("full_msg_id"))
+                if mode == "chunks_only" or has_full_tg:
+                    s_url = ld["urls"]["stream"]
+                    d_url = ld["urls"].get("download") or f"{s_url}?dl=1"
+                    f_sz = int(v_rec.get("file_size") or 0)
+                    log(f"[Dedup] '{title}' already VERIFIED in S.A.G.E Cloud (TG #{v_rec.get('full_msg_id')}) — reusing.")
+                    synced = await sync_msm_d1(
+                        http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                        title, s_url, d_url, f_sz, quality,
+                        full_msg_id=v_rec.get("full_msg_id"),
+                        full_channel_id=str(v_rec.get("full_channel_id") or full_channel or ""),
+                    )
+                    report.state = BackupState.VERIFIED.value
+                    report.verification_status = "reused_verified"
+                    report.backup_url = s_url
+                    report.elapsed_sec = int(time.time() - t_start)
+                    return {
+                        "status": "reused",
+                        "state": BackupState.VERIFIED.value,
+                        "stream_url": s_url,
+                        "download_url": d_url,
+                        "full_msg_id": v_rec.get("full_msg_id"),
+                        "msm_synced": synced,
+                        "report": report.to_safe_dict(),
+                    }
+                log(f"[Full-TG Repair] '{title}' has verified web chunks but missing Full TG Video — switching to full_only.")
+                existing_stream_url = existing_stream_url or ld["urls"]["stream"]
+                mode = "full_only"
+            elif ld.get("inProgress"):
+                log(f"[Lock-Skip] '{title}' is already actively owned by another worker ({(ld.get('lock') or {}).get('owner_id', 'active')}).")
+                report.state = "SKIPPED_IN_PROGRESS"
+                report.elapsed_sec = int(time.time() - t_start)
+                return {"status": "skipped_in_progress", "state": "SKIPPED_IN_PROGRESS", "report": report.to_safe_dict()}
+            elif not ld.get("acquired"):
+                raise PipelineError(ErrorDiagnostic(
+                    stage="lock_acquire", provider=safe_host(sage_url), http_status=409,
+                    category=ErrorCategory.LOCK_CONFLICT, retry_count=0, retryable=True,
+                    retry_delay_sec=10.0, request_id=new_request_id("lck"),
+                    message="Failed to acquire mandatory upload lock.",
+                    recommendation="Retry once competing upload releases lease."
+                ))
 
-        # --- DOWNLOAD & BUILD SEEKABLE MP4 ---
-        # Auto-reroute raw upstream /api/fetch URLs through MSM_ORIGIN/g/relay-fetch (NEVER inject bogus subjectId=ABC or empty topicId!)
+        idempotency_key = f"{ext_key}:{mode}" if (ext_key and not force_reupload) else ""
+        await tracker.init_or_resume(
+            title=title,
+            mode=mode,
+            ext_key=ext_key,
+            batch_id=ext_batch_id,
+            video_id=ext_video_id,
+            job_id=req_job_id,
+            idempotency_key=idempotency_key,
+            force_new=force_reupload,
+            run_id=run_id,
+        )
+        sage_id = tracker.backup_id
+        report.job_id = tracker.job_id
+        report.backup_id = sage_id
+        if tracker.resumed:
+            log(f"[Resume] Resumed job {tracker.job_id} (backup={mask_id(sage_id)}, state={tracker.state.value}, checkpoints={len(tracker.checkpoints)})")
+
+        await tracker.transition(BackupState.DOWNLOADING)
         msm_origin_env = (cfg.get("msm_origin") or "").strip().rstrip("/")
-        if ("/api/fetch" in source_url.lower() or "/g/relay-fetch" in source_url.lower()) and msm_origin_env and msm_relay_key:
-            p_raw = urlparse(source_url)
-            rq = parse_qs(p_raw.query, keep_blank_values=False)
-            if ext_batch_id and not rq.get("batchId"):
-                rq["batchId"] = [ext_batch_id]
-            if ext_video_id and not rq.get("videoId"):
-                rq["videoId"] = [ext_video_id]
-            if not rq.get("subjectId"):
-                rq["subjectId"] = ["ABC"]
-            clean_pairs = [(k, vals[0]) for k, vals in rq.items() if vals and str(vals[0]).strip()]
-            clean_qs = urlencode(clean_pairs)
-            source_url = f"{msm_origin_env}/g/relay-fetch?{clean_qs}"
-            log("[Relay Bridge] Routed playlist fetch through MSM Study /g/relay-fetch ✓")
+        source_url = build_authorized_relay_url(
+            source_url,
+            msm_origin=msm_origin_env,
+            msm_relay_key=msm_relay_key,
+            ext_batch_id=ext_batch_id,
+            ext_video_id=ext_video_id,
+            subject_id=subject_id,
+        )
 
         src_low = source_url.lower()
         is_dash = ".mpd" in src_low or bool(parse_clear_keys(clear_keys_raw))
@@ -2060,10 +2500,10 @@ async def run_upload_job(
         )
         if not is_dash and not is_hls and not re.search(r"\.(mp4|mkv|webm|mov)(\?|$)", src_low):
             try:
-                p_hdrs = {"User-Agent": random.choice(UA_POOL), "Accept": "*/*", "Range": "bytes=0-63"}
+                p_hdrs = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*", "Range": "bytes=0-63"}
                 if msm_relay_key and "/api/" in src_low:
                     p_hdrs["X-MSM-Relay-Key"] = msm_relay_key
-                async with http.get(source_url, headers=p_hdrs, allow_redirects=True, timeout=aiohttp.ClientTimeout(total=15)) as pr:
+                async with http.get(source_url, headers=p_hdrs, allow_redirects=True, timeout=_make_timeout(15)) as pr:
                     ct = (pr.headers.get("Content-Type") or "").lower()
                     head_b = await pr.content.read(64)
                     if "dash+xml" in ct or b"<MPD" in head_b or b"<mpd" in head_b.lower():
@@ -2074,71 +2514,93 @@ async def run_upload_job(
                 pass
 
         if is_dash:
-            mp4_path, chosen_q = await download_dash_to_mp4(
-                http,
-                source_url,
-                quality,
-                work_dir,
-                clear_keys_raw=clear_keys_raw,
-                proxy_base=proxy_base,
-                relay_key=msm_relay_key,
-                msm_origin=msm_origin_env,
+            mp4_path, chosen_q, dl_meta = await download_dash_to_mp4(
+                http, source_url, quality, work_dir,
+                clear_keys_raw=clear_keys_raw, proxy_base=proxy_base,
+                relay_key=msm_relay_key, msm_origin=msm_origin_env,
             )
         elif is_hls:
-            mp4_path, chosen_q = await download_hls_to_mp4(
-                http,
-                source_url,
-                quality,
-                work_dir,
-                proxy_base=proxy_base,
-                start_hint=start_hint,
-                relay_key=msm_relay_key,
-                msm_origin=msm_origin_env,
-                batch_id=ext_batch_id,
-                video_id=ext_video_id,
-                subject_id=(cfg.get("subject_id") or "").strip(),
+            mp4_path, chosen_q, dl_meta = await download_hls_to_mp4(
+                http, source_url, quality, work_dir,
+                proxy_base=proxy_base, start_hint=start_hint,
+                relay_key=msm_relay_key, msm_origin=msm_origin_env,
+                batch_id=ext_batch_id, video_id=ext_video_id, subject_id=subject_id,
+                skip_remux=skip_direct_remux,
             )
         else:
-            mp4_path = await download_direct_to_mp4(http, source_url, work_dir)
+            mp4_path, dl_meta = await download_direct_to_mp4(
+                http, source_url, work_dir, skip_remux=skip_direct_remux
+            )
             chosen_q = quality
 
-        file_size = os.path.getsize(mp4_path)
-        duration, width, height, thumb_path = probe_video_and_thumb(mp4_path, work_dir)
-        sha256 = compute_sha256(mp4_path)
-        sage_id = f"sg_{secrets.token_hex(6)}"
-        log(f"[Info] Ready MP4: {fmt_bytes(file_size)} | {fmt_duration(duration)} | {width}x{height} | SHA256: {sha256[:12]}...")
+        report.source_type = dl_meta.get("source_type", "direct")
+        report.segments_ok = int(dl_meta.get("segments_ok") or 0)
+        report.segments_total = int(dl_meta.get("segments_total") or 0)
+        report.downloaded_bytes = int(dl_meta.get("downloaded_bytes") or 0)
+        report.expected_bytes = int(dl_meta.get("expected_bytes") or 0)
 
-        # --- LAYER 3 SHA-256 CONTENT DEDUP (skipped when Admin triggers Force Re-Backup) ---
+        val = validate_mp4_artifact(
+            mp4_path,
+            expected_duration_sec=float(dl_meta.get("expected_duration_sec") or 0.0),
+            probe_fn=probe_fn,
+        )
+        file_size = val["file_size"]
+        duration = val["duration"]
+        width = val["width"] or 1280
+        height = val["height"] or 720
+        _, _, _, thumb_path = probe_video_and_thumb(mp4_path, work_dir) if probe_fn is None else (duration, width, height, None)
+        sha256 = compute_sha256(mp4_path)
+        effective_chunk_size = int(cfg.get("chunk_size") or CHUNK_SIZE)
+        expected_chunks = math.ceil(file_size / effective_chunk_size)
+
+        report.download_status = "verified"
+        report.downloaded_bytes = file_size
+        report.sha256 = sha256
+        report.chunks_total = expected_chunks if mode in ("dual", "chunks_only") else 0
+
+        await tracker.transition(
+            BackupState.DOWNLOAD_VERIFIED,
+            source_type=report.source_type,
+            file_size=file_size,
+            expected_chunks=expected_chunks,
+            duration=duration,
+            width=width,
+            height=height,
+            sha256=sha256,
+        )
+        log(f"[Download Verified] {fmt_bytes(file_size)} | {fmt_duration(duration)} | {width}x{height} | SHA256={sha256[:12]}...")
+
         existing_stream = None
         if sage_url and sage_key and mode in ("dual", "chunks_only") and not force_reupload:
             try:
                 async with http.get(
                     f"{sage_url}/api/check-hash?hash={sha256}&ext_key={ext_key}",
                     headers={"X-Sage-Key": sage_key},
-                    timeout=aiohttp.ClientTimeout(total=15),
+                    timeout=_make_timeout(15),
                 ) as r:
                     if r.status == 200:
                         jd = await r.json()
                         if jd.get("exists") and jd.get("video"):
                             existing_stream = jd["video"]
-                            log(f"[Dedup-SHA256] Identical file already stored: {mask_id(existing_stream['id'])} (0-byte reuse!)")
+                            log(f"[Dedup-SHA256] Identical VERIFIED backup already stored: {mask_id(existing_stream['id'])}")
             except Exception as e:
-                log(f"[Warn] Dedup check skipped: {e}")
+                log(f"[Warn] Dedup check error (continuing): {e}")
 
-        chunks_meta = []
+        chunks_meta: list[dict] = []
         stream_url = ""
         download_url = ""
         full_msg_id = None
         full_video_warning = ""
         msm_synced = False
 
-        async def _register_sage_d1(f_msg_id):
+        async def _register_sage_d1(f_msg_id: int | None, require_verify: bool = True):
             if not (sage_url and sage_key):
                 return
             if existing_stream and not f_msg_id:
                 return
             payload = {
                 "id": sage_id,
+                "job_id": tracker.job_id,
                 "title": title,
                 "file_size": file_size,
                 "duration": duration,
@@ -2153,39 +2615,87 @@ async def run_upload_job(
                 "video_id": ext_video_id,
                 "ext_key": ext_key,
                 "chunks": chunks_meta,
+                "require_verify": require_verify,
             }
-            async with http.post(
-                f"{sage_url}/api/register",
-                headers={"X-Sage-Key": sage_key, "Content-Type": "application/json"},
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                reg_txt = await resp.text()
-                if resp.status >= 400:
-                    raise RuntimeError(f"S.A.G.E Cloud D1 register failed ({resp.status}): {reg_txt}")
-                log(f"[D1] Registered in S.A.G.E Cloud: {mask_id(sage_id)}" + (f" (TG #{f_msg_id})" if f_msg_id else ""))
+            for reg_try in range(3):
+                req_id = new_request_id("reg")
+                async with http.post(
+                    f"{sage_url}/api/register",
+                    headers={"X-Sage-Key": sage_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=_make_timeout(30),
+                ) as resp:
+                    reg_txt = await resp.text()
+                    if resp.status < 300:
+                        report.d1_status = "registered"
+                        log(f"[D1] Registered {mask_id(sage_id)} (status=REGISTERED, pending verification)")
+                        return
+                    diag = classify_http_error(
+                        stage="d1_register", provider=safe_host(sage_url), status=int(resp.status),
+                        retry_count=reg_try, headers=resp.headers, body_text=reg_txt, request_id=req_id,
+                    )
+                    if not diag.retryable or reg_try + 1 >= 3:
+                        raise PipelineError(diag)
+                    await asyncio.sleep(diag.retry_delay_sec)
 
-        # --- PART A: 19 MB CHUNKS VIA DIRECT BOT API HTTPS (ZERO TG_STRING_SESSION!) ---
         if mode in ("dual", "chunks_only"):
             if existing_stream:
                 sage_id = existing_stream["id"]
                 stream_url = f"{sage_url}/v/{sage_id}.mp4"
                 download_url = f"{stream_url}?dl=1"
+                report.backup_id = sage_id
+                report.chunks_ok = int(existing_stream.get("total_chunks") or expected_chunks)
+                report.chunks_reused = report.chunks_ok
+                report.d1_status = "reused"
             else:
                 if not chunk_channel or not bot_token:
-                    raise RuntimeError("CHUNK_CHANNEL_ID aur BOT_TOKEN required hain chunks/dual mode ke liye.")
-                chunks_meta = await upload_chunks_via_bot_api(http, bot_token, chunk_channel, mp4_path, file_size, sage_id)
+                    raise PipelineError(ErrorDiagnostic(
+                        stage="chunk_upload", provider="config", http_status=None,
+                        category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+                        retry_delay_sec=0.0, request_id=new_request_id("cfg"),
+                        message="CHUNK_CHANNEL_ID and BOT_TOKEN are required for dual/chunks_only mode.",
+                        recommendation="Configure CHUNK_CHANNEL_ID and BOT_TOKEN secrets."
+                    ))
+                reusable = tracker.reusable_chunks_for_file(file_size, sha256, effective_chunk_size)
+                await tracker.transition(BackupState.UPLOADING_CHUNKS)
+                chunks_meta, reused_n = await upload_chunks_via_bot_api(
+                    http, bot_token, chunk_channel, mp4_path, file_size, sage_id,
+                    job_tracker=tracker, reusable_chunks=reusable,
+                    chunk_size=effective_chunk_size, lease_mgr=lease_mgr,
+                )
+                report.chunks_ok = len(chunks_meta)
+                report.chunks_reused = reused_n
+                await tracker.transition(BackupState.CHUNKS_UPLOADED)
                 if sage_url and sage_key:
                     stream_url = f"{sage_url}/v/{sage_id}.mp4"
                     download_url = f"{stream_url}?dl=1"
-                # Register chunks in D1 & sync MSM Study IMMEDIATELY so Part A is NEVER lost if Part B fails!
-                await _register_sage_d1(None)
+                await _register_sage_d1(None, require_verify=True)
+                await tracker.transition(BackupState.D1_REGISTERED)
+
+                if sage_url and sage_key:
+                    await tracker.transition(BackupState.VERIFYING)
+                    ver_res = await verify_remote_backup(
+                        http,
+                        sage_url=sage_url,
+                        backup_id=sage_id,
+                        mp4_path=mp4_path,
+                        expected_file_size=file_size,
+                        expected_chunks=len(chunks_meta),
+                    )
+                    await tracker.mark_verified(
+                        backup_id=sage_id,
+                        probe=ver_res["probe"],
+                        range_checks=ver_res["range_checks"],
+                    )
+                    report.verification_status = "verified"
+                    log(f"[VERIFIED ✓] End-to-end probe & SHA-256 byte-range verification passed for {mask_id(sage_id)}!")
+
+            report.backup_url = stream_url
             msm_synced = await sync_msm_d1(
                 http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
-                title, stream_url, download_url, file_size, chosen_q
+                title, stream_url, download_url, file_size, chosen_q,
             )
 
-        # --- PART B: FULL 2-HOUR SEEKABLE VIDEO VIA INITIALIZED PARALLEL MTPROTO (GUARANTEED RETRY!) ---
         need_part_b = mode in ("dual", "full_only") and (not existing_stream or not existing_stream.get("full_msg_id"))
         if existing_stream and not stream_url and sage_url:
             sage_id = existing_stream["id"]
@@ -2201,10 +2711,11 @@ async def run_upload_job(
         if need_part_b:
             try:
                 if not full_channel:
-                    raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing hai full_only/dual mode ke liye.")
+                    raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing for full_only/dual mode.")
                 max_tg_bytes = (3900 if (file_size > 2000 * 1024 * 1024 and string_session) else 2000) * 1024 * 1024
                 if file_size > max_tg_bytes:
                     full_video_warning = f"Skipped Full TG Video: {fmt_bytes(file_size)} > {max_tg_bytes // (1024 * 1024)} MB Telegram limit"
+                    report.full_tg_status = "skipped_size_limit"
                     log(f"[Full Video] {full_video_warning}")
                 else:
                     last_mt_err = None
@@ -2216,14 +2727,10 @@ async def run_upload_job(
                         try:
                             if not use_shared:
                                 if not (api_id and api_hash and (bot_token or string_session)):
-                                    raise RuntimeError("API_ID, API_HASH aur BOT_TOKEN (ya TG_STRING_SESSION) required hain Full TG Video mode ke liye.")
-                                log(f"[Step 4/4] Connecting MTProto Turbo Client for Full 2-Hr Video (attempt {mt_try + 1}/2, bot={prefer_bot_mt})...")
+                                    raise RuntimeError("API_ID, API_HASH and BOT_TOKEN (or TG_STRING_SESSION) required for Full TG Video.")
                                 client = await connect_mtproto_client(
-                                    api_id,
-                                    api_hash,
-                                    string_session=string_session,
-                                    bot_token=bot_token,
-                                    prefer_bot=prefer_bot_mt,
+                                    api_id, api_hash,
+                                    string_session=string_session, bot_token=bot_token, prefer_bot=prefer_bot_mt,
                                 )
                                 pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
                                 await pool.start()
@@ -2231,12 +2738,9 @@ async def run_upload_job(
                                 full_entity = await resolve_tg_channel_entity(client, full_channel)
                             except Exception as ent_err:
                                 if prefer_bot_mt and string_session:
-                                    log(f"  [Full Video] Bot ko FULL_VIDEO_CHANNEL_ID ({full_channel}) mein access nahi mila ({ent_err}) — Bot ko channel Admin banao! Falling back to TG_STRING_SESSION...")
                                     prefer_bot_mt = False
                                     raise RuntimeError(f"Bot channel access missing: {ent_err}")
-                                raise RuntimeError(f"Bot ko FULL_VIDEO_CHANNEL_ID mein Admin banao (Post Messages permission): {ent_err}")
-                            mode_tag = "Bot MTProto" if getattr(client, "_sage_is_bot", False) else "User MTProto"
-                            log(f"[Full Video] Uploading complete {fmt_bytes(file_size)} MP4 via {mode_tag} ({len(pool.senders) or 1} sockets)...")
+                                raise RuntimeError(f"Ensure Bot is Admin with Post Messages permission in FULL_VIDEO_CHANNEL_ID: {ent_err}")
                             inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
                             cap_lines = [
                                 f"🎬 **{title}**",
@@ -2254,6 +2758,8 @@ async def run_upload_job(
                                 supports_streaming=True,
                             )
                             full_msg_id = sent_full.id
+                            report.full_msg_id = full_msg_id
+                            report.full_tg_status = "uploaded"
                             log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
                             last_mt_err = None
                             break
@@ -2264,7 +2770,6 @@ async def run_upload_job(
                                 prefer_bot_mt = False
                             if "AuthKeyDuplicatedError" in err_s or mt_try == 1:
                                 raise
-                            log(f"  [Full Video] MTProto retry ({mt_e}) — reconnecting fresh client in 3s...")
                             await asyncio.sleep(3)
                         finally:
                             if not use_shared and pool is not None:
@@ -2275,45 +2780,76 @@ async def run_upload_job(
                     if last_mt_err is not None:
                         raise last_mt_err
 
-                    # Update D1 row with full_msg_id (safe upsert preserves chunks!) & update MSM D1 with TG Bot metadata!
-                    await _register_sage_d1(full_msg_id)
+                    if mode == "full_only":
+                        await tracker.transition(BackupState.FULL_VIDEO_UPLOADED, full_msg_id=full_msg_id, full_channel_id=full_channel)
+                        await _register_sage_d1(full_msg_id, require_verify=True)
+                        await tracker.mark_verified(backup_id=sage_id, full_msg_id=full_msg_id)
+                        report.verification_status = "verified"
+                    else:
+                        chunks_meta = []
+                        await _register_sage_d1(full_msg_id, require_verify=False)
+
                     if stream_url and full_msg_id:
                         msm_synced = await sync_msm_d1(
                             http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
                             title, stream_url, download_url, file_size, chosen_q,
-                            full_msg_id=full_msg_id, full_channel_id=full_channel
+                            full_msg_id=full_msg_id, full_channel_id=full_channel,
                         )
             except Exception as part_b_err:
                 if mode == "full_only":
                     raise
-                full_video_warning = str(part_b_err)[:260]
-                log(f"[Warn] Full 2-Hr TG Video skipped ({full_video_warning}) — 19 MB Stream & MSM D1 backup are ALREADY SAVED ✓")
+                full_video_warning = redact_secrets(part_b_err, 240)
+                report.full_tg_status = "failed_nonfatal"
+                log(f"[Warn] Full TG Video skipped ({full_video_warning}) — Verified chunk backup is intact.")
 
         elapsed = int(time.time() - t_start)
+        report.state = tracker.state.value
+        report.elapsed_sec = elapsed
+        final_status = "reused" if existing_stream else ("verified_chunks_only" if full_video_warning else "verified")
         return {
-            "status": "reused" if existing_stream else ("partial_stream_ok" if full_video_warning else "uploaded"),
+            "status": final_status,
+            "state": tracker.state.value,
+            "job_id": tracker.job_id,
             "id": sage_id,
             "title": title,
             "size": file_size,
             "duration": duration,
+            "sha256": sha256,
             "elapsed": elapsed,
             "stream_url": stream_url,
             "download_url": download_url,
             "full_msg_id": full_msg_id,
             "full_video_warning": full_video_warning,
             "msm_synced": msm_synced,
+            "report": report.to_safe_dict(),
+            "report_md": report.format_markdown(),
         }
-    finally:
-        if lock_acquired and ext_key and sage_url and sage_key:
+    except Exception as exc:
+        diag = exc.diag if isinstance(exc, PipelineError) else classify_exception(
+            stage="pipeline", provider="sage_cloud", exc=exc
+        )
+        fail_state = BackupState.FAILED_RETRYABLE if diag.retryable else BackupState.FAILED_PERMANENT
+        report.state = fail_state.value
+        report.failure_category = diag.category.value
+        report.failure_detail = diag.message
+        report.recovery_recommendation = diag.recommendation
+        report.elapsed_sec = int(time.time() - t_start)
+        if tracker.job_id:
             try:
-                await http.post(
-                    f"{sage_url}/api/lock/release",
-                    headers={"X-Sage-Key": sage_key, "Content-Type": "application/json"},
-                    json={"lock_key": ext_key},
-                    timeout=aiohttp.ClientTimeout(total=10),
+                await tracker.transition(
+                    fail_state,
+                    failure_stage=diag.stage,
+                    failure_category=diag.category.value,
+                    failure_detail=diag.message,
                 )
             except Exception:
                 pass
+        log(f"[FAILED] {diag.format_line()}")
+        log(report.format_markdown())
+        raise
+    finally:
+        if lease_mgr is not None:
+            await lease_mgr.release()
         if own_http:
             await http.close()
         shutil.rmtree(work_dir, ignore_errors=True)
@@ -2337,28 +2873,19 @@ async def main():
         "quality": os.environ.get("TARGET_QUALITY", "480p"),
         "video_id": os.environ.get("EXT_VIDEO_ID", ""),
         "batch_id": os.environ.get("EXT_BATCH_ID", ""),
+        "subject_id": os.environ.get("EXT_SUBJECT_ID", ""),
         "extra_ids": os.environ.get("EXTRA_IDS", ""),
         "proxy_base": os.environ.get("PROXY_BASE", ""),
         "clear_keys": os.environ.get("CLEAR_KEYS", ""),
         "msm_callback_url": os.environ.get("MSM_CALLBACK_URL", ""),
+        "job_id": os.environ.get("RESUME_JOB_ID", ""),
         "force_reupload": os.environ.get("FORCE_REUPLOAD", "false"),
     }
     res = await run_upload_job(cfg)
     summary = [
-        f"## ⚡ S.A.G.E Cloud Upload Complete (`{res.get('status')}` · `{res.get('elapsed', 0)}s`)",
-        f"- **Title:** {cfg['title']}",
+        f"## S.A.G.E Cloud Backup Complete (`{res.get('state')}` · `{res.get('elapsed', 0)}s`)",
+        res.get("report_md", ""),
     ]
-    if res.get("size"):
-        summary.append(f"- **Size & Duration:** `{fmt_bytes(res['size'])}` · `{fmt_duration(res.get('duration', 0))}`")
-    if res.get("stream_url"):
-        summary.append(f"- **Vault Entry:** `{mask_id(res.get('id', ''))}` (Open S.A.G.E Cloud Admin for full URL)")
-    if res.get("full_msg_id"):
-        summary.append(f"- **Full Telegram Video:** Message ID `{res['full_msg_id']}`")
-    elif res.get("full_video_warning"):
-        summary.append(f"- **Full Telegram Video:** ⚠️ {res['full_video_warning']}")
-    if cfg["video_id"]:
-        summary.append(f"- **MSM Study D1 Sync:** {'✅ Saved' if res.get('msm_synced') else '⚠️ Skipped'}")
-
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
         with open(summary_path, "a", encoding="utf-8") as sf:
