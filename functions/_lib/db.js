@@ -7,6 +7,7 @@ export const CORS_HEADERS = {
 
 export const BACKUP_STATES = Object.freeze([
   "QUEUED",
+  "RETRY_QUEUED",
   "DOWNLOADING",
   "DOWNLOAD_VERIFIED",
   "UPLOADING_CHUNKS",
@@ -21,6 +22,48 @@ export const BACKUP_STATES = Object.freeze([
 ]);
 
 export const BACKUP_STATE_SET = new Set(BACKUP_STATES);
+
+export const TERMINAL_BACKUP_STATES = new Set(["VERIFIED", "FAILED_PERMANENT"]);
+
+export const RESUMABLE_BACKUP_STATES = Object.freeze([
+  "QUEUED",
+  "RETRY_QUEUED",
+  "DOWNLOADING",
+  "DOWNLOAD_VERIFIED",
+  "UPLOADING_CHUNKS",
+  "CHUNKS_PARTIALLY_UPLOADED",
+  "CHUNKS_UPLOADED",
+  "FULL_VIDEO_UPLOADED",
+  "D1_REGISTERED",
+  "VERIFYING",
+  "FAILED_RETRYABLE",
+]);
+
+export const VALID_BACKUP_TRANSITIONS = Object.freeze({
+  QUEUED: new Set(["DOWNLOADING", "UPLOADING_CHUNKS", "VERIFYING", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  RETRY_QUEUED: new Set(["DOWNLOADING", "UPLOADING_CHUNKS", "VERIFYING", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  DOWNLOADING: new Set(["DOWNLOADING", "DOWNLOAD_VERIFIED", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  DOWNLOAD_VERIFIED: new Set(["DOWNLOADING", "UPLOADING_CHUNKS", "CHUNKS_PARTIALLY_UPLOADED", "CHUNKS_UPLOADED", "FULL_VIDEO_UPLOADED", "D1_REGISTERED", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  UPLOADING_CHUNKS: new Set(["DOWNLOADING", "UPLOADING_CHUNKS", "CHUNKS_PARTIALLY_UPLOADED", "CHUNKS_UPLOADED", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  CHUNKS_PARTIALLY_UPLOADED: new Set(["DOWNLOADING", "UPLOADING_CHUNKS", "CHUNKS_PARTIALLY_UPLOADED", "CHUNKS_UPLOADED", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  CHUNKS_UPLOADED: new Set(["DOWNLOADING", "D1_REGISTERED", "FULL_VIDEO_UPLOADED", "VERIFYING", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  FULL_VIDEO_UPLOADED: new Set(["D1_REGISTERED", "VERIFYING", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  D1_REGISTERED: new Set(["DOWNLOADING", "VERIFYING", "FULL_VIDEO_UPLOADED", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  VERIFYING: new Set(["VERIFYING", "VERIFIED", "FAILED_RETRYABLE", "FAILED_PERMANENT"]),
+  VERIFIED: new Set([]),
+  FAILED_RETRYABLE: new Set(["RETRY_QUEUED", "DOWNLOADING", "UPLOADING_CHUNKS", "CHUNKS_PARTIALLY_UPLOADED", "D1_REGISTERED", "VERIFYING", "FAILED_PERMANENT"]),
+  FAILED_PERMANENT: new Set([]),
+});
+
+export function isValidBackupTransition(fromState, toState) {
+  const from = String(fromState || "").trim().toUpperCase();
+  const to = String(toState || "").trim().toUpperCase();
+  if (!BACKUP_STATE_SET.has(from) || !BACKUP_STATE_SET.has(to)) return false;
+  if (TERMINAL_BACKUP_STATES.has(from)) return false;
+  if (from === to) return true;
+  const allowed = VALID_BACKUP_TRANSITIONS[from];
+  return Boolean(allowed && allowed.has(to));
+}
 
 const enc = new TextEncoder();
 
@@ -159,6 +202,7 @@ export async function ensureSchema(db) {
     )`),
     db.prepare(`CREATE TABLE IF NOT EXISTS backup_jobs (
       job_id TEXT PRIMARY KEY,
+      parent_job_id TEXT,
       backup_id TEXT NOT NULL,
       ext_key TEXT,
       idempotency_key TEXT UNIQUE,
@@ -215,6 +259,8 @@ export async function ensureSchema(db) {
     `ALTER TABLE upload_locks ADD COLUMN heartbeat_at INTEGER`,
     `CREATE INDEX IF NOT EXISTS idx_videos_ext_key ON videos(ext_key)`,
     `CREATE INDEX IF NOT EXISTS idx_videos_ext_status ON videos(ext_key, status, created_at DESC)`,
+    `ALTER TABLE backup_jobs ADD COLUMN parent_job_id TEXT`,
+    `CREATE INDEX IF NOT EXISTS idx_backup_jobs_parent_job_id ON backup_jobs(parent_job_id)`,
   ];
   for (const sql of migrations) {
     try {
