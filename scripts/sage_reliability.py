@@ -309,6 +309,7 @@ def validate_response_completeness(
 
 class BackupState(str, Enum):
     QUEUED = "QUEUED"
+    RETRY_QUEUED = "RETRY_QUEUED"
     DOWNLOADING = "DOWNLOADING"
     DOWNLOAD_VERIFIED = "DOWNLOAD_VERIFIED"
     UPLOADING_CHUNKS = "UPLOADING_CHUNKS"
@@ -322,20 +323,48 @@ class BackupState(str, Enum):
     FAILED_PERMANENT = "FAILED_PERMANENT"
 
 
+TERMINAL_STATES: set[BackupState] = {
+    BackupState.VERIFIED,
+    BackupState.FAILED_PERMANENT,
+}
+
+RESUMABLE_STATES: set[BackupState] = {
+    BackupState.QUEUED,
+    BackupState.RETRY_QUEUED,
+    BackupState.DOWNLOADING,
+    BackupState.DOWNLOAD_VERIFIED,
+    BackupState.UPLOADING_CHUNKS,
+    BackupState.CHUNKS_PARTIALLY_UPLOADED,
+    BackupState.CHUNKS_UPLOADED,
+    BackupState.FULL_VIDEO_UPLOADED,
+    BackupState.D1_REGISTERED,
+    BackupState.VERIFYING,
+    BackupState.FAILED_RETRYABLE,
+}
+
 VALID_TRANSITIONS: dict[BackupState, set[BackupState]] = {
     BackupState.QUEUED: {BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.VERIFYING, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.DOWNLOADING: {BackupState.DOWNLOAD_VERIFIED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.DOWNLOAD_VERIFIED: {BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.CHUNKS_UPLOADED, BackupState.FULL_VIDEO_UPLOADED, BackupState.D1_REGISTERED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.UPLOADING_CHUNKS: {BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.CHUNKS_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.CHUNKS_PARTIALLY_UPLOADED: {BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.CHUNKS_UPLOADED: {BackupState.D1_REGISTERED, BackupState.FULL_VIDEO_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.RETRY_QUEUED: {BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.VERIFYING, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.DOWNLOADING: {BackupState.DOWNLOADING, BackupState.DOWNLOAD_VERIFIED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.DOWNLOAD_VERIFIED: {BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.CHUNKS_UPLOADED, BackupState.FULL_VIDEO_UPLOADED, BackupState.D1_REGISTERED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.UPLOADING_CHUNKS: {BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.CHUNKS_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.CHUNKS_PARTIALLY_UPLOADED: {BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.CHUNKS_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.CHUNKS_UPLOADED: {BackupState.DOWNLOADING, BackupState.D1_REGISTERED, BackupState.FULL_VIDEO_UPLOADED, BackupState.VERIFYING, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
     BackupState.FULL_VIDEO_UPLOADED: {BackupState.D1_REGISTERED, BackupState.VERIFYING, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.D1_REGISTERED: {BackupState.VERIFYING, BackupState.FULL_VIDEO_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.VERIFYING: {BackupState.VERIFIED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
-    BackupState.VERIFIED: {BackupState.VERIFIED},
-    BackupState.FAILED_RETRYABLE: {BackupState.QUEUED, BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.D1_REGISTERED, BackupState.VERIFYING, BackupState.FAILED_PERMANENT},
-    BackupState.FAILED_PERMANENT: {BackupState.QUEUED},
+    BackupState.D1_REGISTERED: {BackupState.DOWNLOADING, BackupState.VERIFYING, BackupState.FULL_VIDEO_UPLOADED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.VERIFYING: {BackupState.VERIFYING, BackupState.VERIFIED, BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT},
+    BackupState.VERIFIED: set(),
+    BackupState.FAILED_RETRYABLE: {BackupState.RETRY_QUEUED, BackupState.DOWNLOADING, BackupState.UPLOADING_CHUNKS, BackupState.CHUNKS_PARTIALLY_UPLOADED, BackupState.D1_REGISTERED, BackupState.VERIFYING, BackupState.FAILED_PERMANENT},
+    BackupState.FAILED_PERMANENT: set(),
 }
+
+
+def is_valid_transition(from_state: BackupState, to_state: BackupState) -> bool:
+    if from_state in TERMINAL_STATES:
+        return False
+    if from_state == to_state:
+        return True
+    return to_state in VALID_TRANSITIONS.get(from_state, set())
 
 
 def validate_chunk_manifest(chunks: list[dict], expected_file_size: int) -> tuple[bool, str]:
@@ -384,9 +413,13 @@ class BackupJobTracker:
         self.sage_key = (sage_key or "").strip()
         self.enabled = bool(self.http and self.sage_url and self.sage_key)
         self.job_id: str = ""
+        self.parent_job_id: str = ""
         self.backup_id: str = ""
         self.state: BackupState = BackupState.QUEUED
         self.resumed: bool = False
+        self.retried: bool = False
+        self.skipped_terminal: bool = False
+        self.terminal_job: dict | None = None
         self.existing_sha256: str = ""
         self.existing_file_size: int = 0
         self.checkpoints: dict[int, dict] = {}
@@ -410,6 +443,8 @@ class BackupJobTracker:
                         data = {}
                     if resp.status < 300:
                         return data
+                    if resp.status == 409:
+                        raise ValueError(str(data.get("error") or f"State transition conflict (HTTP 409): {txt[:200]}"))
                     diag = classify_http_error(
                         stage=f"d1:{path}", provider=safe_host(url), status=resp.status,
                         retry_count=attempt, headers=resp.headers, body_text=txt,
@@ -418,7 +453,7 @@ class BackupJobTracker:
                     if not diag.retryable or attempt + 1 >= retries:
                         raise PipelineError(diag)
                     await asyncio.sleep(diag.retry_delay_sec)
-            except PipelineError:
+            except (PipelineError, ValueError):
                 raise
             except Exception as exc:
                 diag = classify_exception(stage=f"d1:{path}", provider=safe_host(url), exc=exc, retry_count=attempt, request_id=req_id)
@@ -436,44 +471,19 @@ class BackupJobTracker:
         except Exception:
             return sec
 
-    async def init_or_resume(
-        self,
-        *,
-        title: str,
-        mode: str,
-        ext_key: str = "",
-        batch_id: str = "",
-        video_id: str = "",
-        job_id: str = "",
-        idempotency_key: str = "",
-        force_new: bool = False,
-        run_id: str = "",
-    ) -> dict:
-        if not self.enabled:
-            self.job_id = job_id or f"local_{secrets.token_hex(6)}"
-            self.backup_id = f"sg_{secrets.token_hex(6)}"
-            self.state = BackupState.QUEUED
-            return {"resumed": False, "job_id": self.job_id, "backup_id": self.backup_id}
-
-        res = await self._post_json("/api/jobs/init", {
-            "title": title,
-            "mode": mode,
-            "ext_key": ext_key,
-            "batch_id": batch_id,
-            "video_id": video_id,
-            "job_id": job_id,
-            "idempotency_key": idempotency_key,
-            "force_new": force_new,
-            "run_id": run_id,
-        })
+    def _hydrate_from_response(self, res: dict, fallback_job_id: str = ""):
         job = res.get("job") or {}
-        self.job_id = str(job.get("job_id") or job_id or f"job_{secrets.token_hex(6)}")
+        self.job_id = str(job.get("job_id") or fallback_job_id or f"job_{secrets.token_hex(6)}")
+        self.parent_job_id = str(job.get("parent_job_id") or res.get("parent_job_id") or "")
         self.backup_id = str(job.get("backup_id") or f"sg_{secrets.token_hex(6)}")
         try:
             self.state = BackupState(str(job.get("state") or "QUEUED"))
         except ValueError:
             self.state = BackupState.QUEUED
         self.resumed = bool(res.get("resumed"))
+        self.retried = bool(res.get("retried"))
+        self.skipped_terminal = bool(res.get("skipped_terminal"))
+        self.terminal_job = res.get("terminal_job") if isinstance(res.get("terminal_job"), dict) else None
         self.existing_sha256 = str(job.get("sha256") or "")
         self.existing_file_size = int(job.get("file_size") or 0)
         self.checkpoints = {}
@@ -489,6 +499,69 @@ class BackupJobTracker:
                     "chunk_sha256": ck.get("chunk_sha256"),
                     "status": ck.get("status"),
                 }
+
+    async def init_or_resume(
+        self,
+        *,
+        title: str,
+        mode: str,
+        ext_key: str = "",
+        batch_id: str = "",
+        video_id: str = "",
+        job_id: str = "",
+        idempotency_key: str = "",
+        force_new: bool = False,
+        explicit_retry: bool = False,
+        run_id: str = "",
+    ) -> dict:
+        if not self.enabled:
+            self.job_id = job_id or f"local_{secrets.token_hex(6)}"
+            self.backup_id = f"sg_{secrets.token_hex(6)}"
+            self.state = BackupState.RETRY_QUEUED if explicit_retry else BackupState.QUEUED
+            self.resumed = False
+            self.retried = bool(explicit_retry)
+            self.skipped_terminal = False
+            return {"resumed": False, "job_id": self.job_id, "backup_id": self.backup_id}
+
+        res = await self._post_json("/api/jobs/init", {
+            "title": title,
+            "mode": mode,
+            "ext_key": ext_key,
+            "batch_id": batch_id,
+            "video_id": video_id,
+            "job_id": job_id,
+            "idempotency_key": idempotency_key,
+            "force_new": force_new,
+            "explicit_retry": explicit_retry,
+            "run_id": run_id,
+        })
+        self._hydrate_from_response(res, fallback_job_id=job_id)
+
+        # Client-side safety net: even against an older Worker build, NEVER treat a terminal FAILED_PERMANENT job as resumed!
+        if self.state == BackupState.FAILED_PERMANENT:
+            self.resumed = False
+            self.skipped_terminal = True
+            self.terminal_job = self.terminal_job or (res.get("job") or {})
+        return res
+
+    async def retry_failed_job(self, failed_job_id: str, *, title: str = "", mode: str = "", run_id: str = "") -> dict:
+        """Controlled explicit retry for a terminal FAILED_PERMANENT (or FAILED_RETRYABLE) job."""
+        if not self.enabled:
+            self.parent_job_id = failed_job_id
+            self.job_id = f"local_retry_{secrets.token_hex(6)}"
+            self.backup_id = f"sg_{secrets.token_hex(6)}"
+            self.state = BackupState.RETRY_QUEUED
+            self.resumed = False
+            self.retried = True
+            self.skipped_terminal = False
+            return {"ok": True, "retried": True, "parent_job_id": failed_job_id, "job_id": self.job_id}
+
+        res = await self._post_json(f"/api/jobs/{failed_job_id}/retry", {
+            "title": title,
+            "mode": mode,
+            "run_id": run_id,
+        })
+        self._hydrate_from_response(res)
         return res
 
     def reusable_chunks_for_file(self, file_size: int, sha256: str, chunk_size: int) -> dict[int, dict]:
@@ -514,16 +587,14 @@ class BackupJobTracker:
         return valid
 
     async def transition(self, next_state: BackupState, **fields) -> None:
-        if next_state not in VALID_TRANSITIONS.get(self.state, set()) and next_state != self.state:
-            if next_state not in (BackupState.FAILED_RETRYABLE, BackupState.FAILED_PERMANENT):
-                raise ValueError(f"Invalid backup state transition: {self.state.value} -> {next_state.value}")
+        if not is_valid_transition(self.state, next_state):
+            raise ValueError(f"Invalid backup state transition: {self.state.value} -> {next_state.value}")
+        if self.enabled and self.job_id:
+            payload = {"state": next_state.value, **fields}
+            res = await self._post_json(f"/api/jobs/{self.job_id}/state", payload)
+            if res.get("invalidated_chunks"):
+                self.checkpoints.clear()
         self.state = next_state
-        if not self.enabled or not self.job_id:
-            return
-        payload = {"state": next_state.value, **fields}
-        res = await self._post_json(f"/api/jobs/{self.job_id}/state", payload)
-        if res.get("invalidated_chunks"):
-            self.checkpoints.clear()
 
     async def record_chunk(self, chunk_meta: dict) -> None:
         idx = int(chunk_meta["chunk_index"])

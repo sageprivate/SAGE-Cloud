@@ -130,6 +130,9 @@ async def fetch_resumable_jobs(http: Any, sage_url: str, sage_key: str) -> dict[
             data = await resp.json(content_type=None)
             out: dict[str, dict] = {}
             for j in (data.get("jobs") or []):
+                st = str(j.get("state") or "").strip().upper()
+                if st in ("FAILED_PERMANENT", "VERIFIED"):
+                    continue
                 ek = str(j.get("ext_key") or "").strip()
                 if ek and ek not in out:
                     out[ek] = j
