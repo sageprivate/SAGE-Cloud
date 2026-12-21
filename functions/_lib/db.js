@@ -2,8 +2,25 @@ export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS, HEAD",
   "Access-Control-Allow-Headers": "Content-Type, X-Sage-Key, Authorization, Range",
-  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Sage-Cache",
+  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Sage-Cache, X-Sage-Mode",
 };
+
+export const BACKUP_STATES = Object.freeze([
+  "QUEUED",
+  "DOWNLOADING",
+  "DOWNLOAD_VERIFIED",
+  "UPLOADING_CHUNKS",
+  "CHUNKS_PARTIALLY_UPLOADED",
+  "CHUNKS_UPLOADED",
+  "FULL_VIDEO_UPLOADED",
+  "D1_REGISTERED",
+  "VERIFYING",
+  "VERIFIED",
+  "FAILED_RETRYABLE",
+  "FAILED_PERMANENT",
+]);
+
+export const BACKUP_STATE_SET = new Set(BACKUP_STATES);
 
 const enc = new TextEncoder();
 
@@ -29,6 +46,61 @@ export function randomHex(byteLen = 16) {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export function sanitizeDiagText(raw, maxLen = 300) {
+  let s = String(raw ?? "");
+  s = s.replace(/bot\d+:[A-Za-z0-9_-]{20,}/gi, "bot[REDACTED]");
+  s = s.replace(/(Signature|Policy|Key-Pair-Id|token|key|secret|auth)=([^&\s"']+)/gi, "$1=[REDACTED]");
+  s = s.replace(/sgk_[a-f0-9]{16,}/gi, "sgk_[REDACTED]");
+  s = s.replace(/ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}/gi, "ghp_[REDACTED]");
+  return s.slice(0, maxLen);
+}
+
+export function validateChunkManifest(chunks, expectedFileSize) {
+  if (!Array.isArray(chunks) || chunks.length === 0) {
+    return { ok: false, error: "Chunk list is empty" };
+  }
+  const sizeNum = Number(expectedFileSize || 0);
+  if (!Number.isFinite(sizeNum) || sizeNum <= 0) {
+    return { ok: false, error: "Invalid file_size (must be > 0)" };
+  }
+
+  const sorted = [...chunks].sort((a, b) => Number(a.chunk_index) - Number(b.chunk_index));
+  let expectedStart = 0;
+  let totalBytes = 0;
+
+  for (let i = 0; i < sorted.length; i++) {
+    const c = sorted[i];
+    const idx = Number(c.chunk_index);
+    const bStart = Number(c.byte_start);
+    const bEnd = Number(c.byte_end);
+    const cSize = Number(c.chunk_size ?? c.expected_size);
+    const fid = String(c.bot_file_id || "").trim();
+
+    if (!Number.isInteger(idx) || idx !== i) {
+      return { ok: false, error: `Chunk index gap or duplicate: expected ${i}, got ${c.chunk_index}` };
+    }
+    if (!fid) {
+      return { ok: false, error: `Chunk ${i} missing bot_file_id` };
+    }
+    if (!Number.isInteger(cSize) || cSize <= 0) {
+      return { ok: false, error: `Chunk ${i} invalid chunk_size: ${cSize}` };
+    }
+    if (!Number.isInteger(bStart) || !Number.isInteger(bEnd) || bStart !== expectedStart) {
+      return { ok: false, error: `Chunk ${i} byte_start mismatch: expected ${expectedStart}, got ${bStart}` };
+    }
+    if (bEnd - bStart + 1 !== cSize) {
+      return { ok: false, error: `Chunk ${i} range length (${bEnd - bStart + 1}) != chunk_size (${cSize})` };
+    }
+    expectedStart = bEnd + 1;
+    totalBytes += cSize;
+  }
+
+  if (totalBytes !== sizeNum) {
+    return { ok: false, error: `Sum of chunk sizes (${totalBytes}) != file_size (${sizeNum})` };
+  }
+  return { ok: true, chunks: sorted, totalBytes, count: sorted.length };
+}
+
 let schemaReady = false;
 
 export async function ensureSchema(db) {
@@ -48,6 +120,9 @@ export async function ensureSchema(db) {
       full_channel_id TEXT,
       source_tag TEXT,
       ext_key TEXT,
+      status TEXT NOT NULL DEFAULT 'VERIFIED',
+      verified_at INTEGER,
+      job_id TEXT,
       created_at INTEGER NOT NULL
     )`),
     db.prepare(`CREATE INDEX IF NOT EXISTS idx_videos_sha256 ON videos(sha256)`),
@@ -76,17 +151,76 @@ export async function ensureSchema(db) {
       lock_key TEXT PRIMARY KEY,
       title TEXT,
       actor TEXT,
+      owner_id TEXT,
+      job_id TEXT,
+      heartbeat_at INTEGER,
       expires_at INTEGER NOT NULL,
       created_at INTEGER NOT NULL
     )`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS backup_jobs (
+      job_id TEXT PRIMARY KEY,
+      backup_id TEXT NOT NULL,
+      ext_key TEXT,
+      idempotency_key TEXT UNIQUE,
+      title TEXT NOT NULL,
+      mode TEXT NOT NULL DEFAULT 'dual',
+      source_type TEXT,
+      state TEXT NOT NULL DEFAULT 'QUEUED',
+      file_size INTEGER NOT NULL DEFAULT 0,
+      expected_chunks INTEGER NOT NULL DEFAULT 0,
+      duration INTEGER NOT NULL DEFAULT 0,
+      width INTEGER NOT NULL DEFAULT 0,
+      height INTEGER NOT NULL DEFAULT 0,
+      sha256 TEXT,
+      full_msg_id INTEGER,
+      full_channel_id TEXT,
+      source_tag TEXT,
+      verification_json TEXT,
+      failure_stage TEXT,
+      failure_category TEXT,
+      failure_detail TEXT,
+      retry_count INTEGER NOT NULL DEFAULT 0,
+      run_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      verified_at INTEGER
+    )`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_backup_jobs_ext_key ON backup_jobs(ext_key, updated_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_backup_jobs_state ON backup_jobs(state, updated_at DESC)`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_backup_jobs_backup_id ON backup_jobs(backup_id)`),
+    db.prepare(`CREATE TABLE IF NOT EXISTS backup_chunk_checkpoints (
+      job_id TEXT NOT NULL,
+      backup_id TEXT NOT NULL,
+      chunk_index INTEGER NOT NULL,
+      byte_start INTEGER NOT NULL,
+      byte_end INTEGER NOT NULL,
+      expected_size INTEGER NOT NULL,
+      chunk_sha256 TEXT,
+      bot_file_id TEXT,
+      msg_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'PENDING',
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (job_id, chunk_index)
+    )`),
+    db.prepare(`CREATE INDEX IF NOT EXISTS idx_chunk_ckpt_backup ON backup_chunk_checkpoints(backup_id, chunk_index)`),
   ]);
 
-  try {
-    await db.prepare(`ALTER TABLE videos ADD COLUMN ext_key TEXT`).run();
-  } catch (_) {}
-  try {
-    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_videos_ext_key ON videos(ext_key)`).run();
-  } catch (_) {}
+  const migrations = [
+    `ALTER TABLE videos ADD COLUMN ext_key TEXT`,
+    `ALTER TABLE videos ADD COLUMN status TEXT NOT NULL DEFAULT 'VERIFIED'`,
+    `ALTER TABLE videos ADD COLUMN verified_at INTEGER`,
+    `ALTER TABLE videos ADD COLUMN job_id TEXT`,
+    `ALTER TABLE upload_locks ADD COLUMN owner_id TEXT`,
+    `ALTER TABLE upload_locks ADD COLUMN job_id TEXT`,
+    `ALTER TABLE upload_locks ADD COLUMN heartbeat_at INTEGER`,
+    `CREATE INDEX IF NOT EXISTS idx_videos_ext_key ON videos(ext_key)`,
+    `CREATE INDEX IF NOT EXISTS idx_videos_ext_status ON videos(ext_key, status, created_at DESC)`,
+  ];
+  for (const sql of migrations) {
+    try {
+      await db.prepare(sql).run();
+    } catch (_) {}
+  }
 
   schemaReady = true;
 }
