@@ -201,6 +201,58 @@
         <div id="u-status" class="status"></div>
       </section>
 
+
+      <!-- DIRECT LOCAL MP4 UPLOADER (RESUMABLE 16 MB CHUNKS — SUPPORTS 2 GB+ LARGE FILES!) -->
+      <section class="glass">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;flex-wrap:wrap;gap:8px;">
+          <h3 style="font-size:1.03rem;">📁 Direct Device MP4 Upload (Large Files · 16 MB Resumable)</h3>
+          <span class="badge" id="du-ready-badge">Checking…</span>
+        </div>
+        <div id="du-channel-setup" class="hidden" style="margin-bottom:12px;padding:12px;border-radius:12px;background:rgba(232,0,10,0.08);border:1px solid rgba(232,0,10,0.3);">
+          <div style="font-size:0.83rem;color:#fca5a5;margin-bottom:8px;"><strong>1-Time Setup:</strong> Enter your Telegram Chunk Channel ID (e.g. <code class="mono">-100xxxxxxxxxx</code> where your Bot is Admin) to enable Direct Device Uploads:</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input id="du-channel-input" placeholder="-1001234567890" style="flex:1;min-width:200px;" />
+            <button type="button" id="du-save-channel-btn" class="btn btn-sm">Save Channel ID</button>
+          </div>
+        </div>
+        <form id="direct-upload-form">
+          <div class="grid-2" style="margin-bottom:12px;">
+            <div>
+              <label>Pick Local Video File (.mp4 / .mkv / .ts — up to 2 GB+)</label>
+              <input id="du-file" type="file" accept="video/*,.mp4,.mkv,.ts,.webm" required style="padding:8px;" />
+            </div>
+            <div>
+              <label>Video / Lecture Title</label>
+              <input id="du-title" placeholder="Auto-filled from file name" required />
+            </div>
+          </div>
+          <div class="grid-3" style="margin-bottom:10px;">
+            <div>
+              <label>MSM Batch ID (Optional)</label>
+              <input id="du-batch" placeholder="Optional — links to MSM D1" />
+            </div>
+            <div>
+              <label>MSM Video / Lecture ID (Optional)</label>
+              <input id="du-vid" placeholder="Optional — links to MSM D1" />
+            </div>
+            <div style="display:flex;gap:8px;align-items:flex-end;">
+              <button id="du-btn" class="btn" style="flex:1;" type="submit">Upload to S.A.G.E Cloud</button>
+              <button id="du-cancel-btn" class="btn btn-ghost btn-sm hidden" type="button">Stop</button>
+            </div>
+          </div>
+        </form>
+        <div id="du-prog-wrap" class="hidden" style="margin-top:10px;">
+          <div style="display:flex;justify-content:space-between;font-size:0.82rem;color:#e5e7eb;margin-bottom:6px;gap:8px;flex-wrap:wrap;">
+            <span id="du-prog-label">Preparing…</span>
+            <span id="du-prog-stats" class="mono">0%</span>
+          </div>
+          <div style="height:7px;border-radius:999px;background:rgba(255,255,255,0.1);overflow:hidden;">
+            <div id="du-prog-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#E8000A,#ff4d5a);transition:width 180ms ease;"></div>
+          </div>
+        </div>
+        <div id="du-status" class="status"></div>
+      </section>
+
       <!-- API KEYS MANAGER -->
       <section class="glass">
         <details id="keys-details">
@@ -299,6 +351,13 @@
         $("run-archiver-btn").classList.remove("hidden");
         $("srv-badge").textContent = d.githubReady && d.botReady ? "All Systems OK ✓" : "Check Env Vars";
         $("srv-badge").className = "badge " + (d.githubReady && d.botReady ? "ok" : "warn");
+        if ($("du-ready-badge")) {
+          $("du-ready-badge").textContent = d.directUploadReady ? "Direct Ready ✓" : "Channel ID Needed";
+          $("du-ready-badge").className = d.directUploadReady ? "badge ok" : "badge warn";
+        }
+        if ($("du-channel-setup")) {
+          $("du-channel-setup").classList.toggle("hidden", Boolean(d.directUploadReady));
+        }
         if (d.repo) {
           $("actions-link").href = `https://github.com/${d.repo}/actions/workflows/sage-uploader.yml`;
           $("actions-link").classList.remove("hidden");
@@ -635,6 +694,250 @@
     $("load-more-btn").onclick = () => loadVault(true);
     $("refresh-btn").onclick = () => loadVault(false);
     $("search-q").oninput = () => { clearTimeout(window._st); window._st = setTimeout(() => loadVault(false), 250); };
+
+
+    // --- DIRECT RESUMABLE 16 MB CHUNK UPLOADER (HANDLES 500 MB - 2 GB+ FILES WITHOUT RAM OVERFLOW) ---
+    const DIRECT_CHUNK_SIZE = 16 * 1024 * 1024;
+    let duCancelled = false;
+    let duActiveXhr = null;
+
+    async function sha256HexBytes(buf) {
+      const d = await crypto.subtle.digest("SHA-256", buf);
+      return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    }
+
+    async function buildFastFileFingerprint(file) {
+      const sampleLen = Math.min(65536, file.size);
+      const head = new Uint8Array(await file.slice(0, sampleLen).arrayBuffer());
+      const tailStart = Math.max(0, file.size - sampleLen);
+      const tail = new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer());
+      const meta = new TextEncoder().encode(`${file.name}|${file.size}|${file.lastModified}|`);
+      const merged = new Uint8Array(meta.length + head.length + tail.length);
+      merged.set(meta, 0);
+      merged.set(head, meta.length);
+      merged.set(tail, meta.length + head.length);
+      return (await sha256HexBytes(merged.buffer)).slice(0, 40);
+    }
+
+    function probeLocalVideoMeta(file) {
+      return new Promise((resolve) => {
+        try {
+          const url = URL.createObjectURL(file);
+          const v = document.createElement("video");
+          v.preload = "metadata";
+          const finish = (meta) => {
+            try { URL.revokeObjectURL(url); } catch (_) {}
+            resolve(meta);
+          };
+          const t = setTimeout(() => finish({ duration: 0, width: 0, height: 0 }), 3500);
+          v.onloadedmetadata = () => {
+            clearTimeout(t);
+            finish({
+              duration: Number.isFinite(v.duration) ? Math.round(v.duration) : 0,
+              width: Number(v.videoWidth || 0),
+              height: Number(v.videoHeight || 0),
+            });
+          };
+          v.onerror = () => { clearTimeout(t); finish({ duration: 0, width: 0, height: 0 }); };
+          v.src = url;
+        } catch (_) {
+          resolve({ duration: 0, width: 0, height: 0 });
+        }
+      });
+    }
+
+    function sendDirectChunkXhr(url, blob, onProgress) {
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        duActiveXhr = xhr;
+        xhr.timeout = 180000;
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && typeof onProgress === "function") onProgress(ev.loaded);
+        };
+        xhr.onload = () => {
+          duActiveXhr = null;
+          let parsed = null;
+          try { parsed = JSON.parse(xhr.responseText); } catch (_) {}
+          if (xhr.status >= 200 && xhr.status < 300 && parsed?.ok) {
+            resolve(parsed);
+            return;
+          }
+          const err = new Error(parsed?.error || `Chunk HTTP ${xhr.status}`);
+          err.status = xhr.status;
+          err.retryAfter = Number(parsed?.retry_after || xhr.getResponseHeader("Retry-After") || 0);
+          reject(err);
+        };
+        xhr.onerror = () => { duActiveXhr = null; reject(new Error("Network error uploading chunk")); };
+        xhr.ontimeout = () => { duActiveXhr = null; reject(new Error("Chunk upload timed out")); };
+        xhr.onabort = () => { duActiveXhr = null; reject(new Error("Upload stopped by user")); };
+        xhr.open("POST", url, true);
+        xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.send(blob);
+      });
+    }
+
+    $("du-file").onchange = () => {
+      const f = $("du-file").files?.[0];
+      if (f && !$("du-title").value.trim()) {
+        $("du-title").value = f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+      }
+    };
+
+    $("du-save-channel-btn").onclick = async () => {
+      const ch = $("du-channel-input").value.trim();
+      if (!ch) return;
+      const r = await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chunk_channel_id: ch }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (d.ok) {
+        showToast("Chunk Channel ID saved ✓ Direct Device Upload is READY!");
+        $("du-channel-setup").classList.add("hidden");
+        $("du-ready-badge").textContent = "Direct Ready ✓";
+        $("du-ready-badge").className = "badge ok";
+      } else {
+        showToast(d.error || "Failed to save channel ID", true);
+      }
+    };
+
+    $("du-cancel-btn").onclick = () => {
+      duCancelled = true;
+      try { duActiveXhr?.abort(); } catch (_) {}
+    };
+
+    $("direct-upload-form").onsubmit = async (e) => {
+      e.preventDefault();
+      const file = $("du-file").files?.[0];
+      if (!file || !file.size) return;
+      const title = $("du-title").value.trim() || file.name;
+      const batchId = $("du-batch").value.trim();
+      const videoId = $("du-vid").value.trim();
+      const btn = $("du-btn");
+      const cancelBtn = $("du-cancel-btn");
+      const st = $("du-status");
+      const progWrap = $("du-prog-wrap");
+      const progLabel = $("du-prog-label");
+      const progStats = $("du-prog-stats");
+      const progBar = $("du-prog-bar");
+
+      duCancelled = false;
+      btn.disabled = true;
+      cancelBtn.classList.remove("hidden");
+      progWrap.classList.remove("hidden");
+      st.className = "status";
+
+      try {
+        progLabel.textContent = "Fingerprinting file & reading metadata…";
+        const [fingerprint, meta] = await Promise.all([
+          buildFastFileFingerprint(file),
+          probeLocalVideoMeta(file),
+        ]);
+        const totalChunks = Math.max(1, Math.ceil(file.size / DIRECT_CHUNK_SIZE));
+        const initRes = await fetch("/api/direct-upload/init", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title,
+            filename: file.name,
+            file_size: file.size,
+            chunk_size: DIRECT_CHUNK_SIZE,
+            total_chunks: totalChunks,
+            duration: meta.duration,
+            width: meta.width,
+            height: meta.height,
+            fingerprint,
+            batch_id: batchId,
+            video_id: videoId,
+          }),
+        });
+        const initData = await initRes.json().catch(() => ({}));
+        if (!initRes.ok || !initData.ok) {
+          if (initData.code === "MISSING_CHANNEL_ID") $("du-channel-setup").classList.remove("hidden");
+          throw new Error(initData.error || `Init failed (HTTP ${initRes.status})`);
+        }
+
+        let finalData = initData.already_verified ? initData : null;
+        if (!finalData) {
+          const jobId = initData.job_id;
+          const missing = Array.isArray(initData.missing_chunks) ? initData.missing_chunks : [];
+          let doneChunks = totalChunks - missing.length;
+          let sessionUploadedBytes = 0;
+          const tStart = Date.now();
+          const baseDoneBytes = doneChunks * DIRECT_CHUNK_SIZE;
+
+          const paintProgress = (inFlightBytes = 0) => {
+            const totalDone = Math.min(file.size, baseDoneBytes + sessionUploadedBytes + inFlightBytes);
+            const pct = Math.min(99, Math.round((totalDone / file.size) * 100));
+            const elapsedSec = Math.max(0.8, (Date.now() - tStart) / 1000);
+            const bps = (sessionUploadedBytes + inFlightBytes) / elapsedSec;
+            const mbps = (bps / 1048576).toFixed(2);
+            const remSec = bps > 1024 ? Math.ceil((file.size - totalDone) / bps) : 0;
+            const eta = remSec > 0 ? `${Math.floor(remSec / 60)}m ${remSec % 60}s` : "—";
+            progBar.style.width = `${pct}%`;
+            progStats.textContent = `${pct}% · ${doneChunks}/${totalChunks} · ${mbps} MB/s · ETA ${eta}`;
+          };
+          paintProgress(0);
+
+          for (const idx of missing) {
+            if (duCancelled) throw new Error("Upload paused by user — select the same file anytime to resume!");
+            const byteStart = idx * DIRECT_CHUNK_SIZE;
+            const byteEnd = Math.min(byteStart + DIRECT_CHUNK_SIZE, file.size) - 1;
+            const partBlob = file.slice(byteStart, byteEnd + 1);
+            const chunkUrl = `/api/direct-upload/chunk?job_id=${encodeURIComponent(jobId)}&chunk_index=${idx}&byte_start=${byteStart}&byte_end=${byteEnd}`;
+            progLabel.textContent = `Uploading chunk ${idx + 1} / ${totalChunks} (${fmtBytes(partBlob.size)})…`;
+
+            let uploadedOk = false;
+            let lastErr = null;
+            for (let att = 1; att <= 6; att++) {
+              if (duCancelled) throw new Error("Upload paused by user — select the same file anytime to resume!");
+              try {
+                await sendDirectChunkXhr(chunkUrl, partBlob, (loaded) => paintProgress(loaded));
+                uploadedOk = true;
+                break;
+              } catch (err) {
+                lastErr = err;
+                if (duCancelled) throw err;
+                const waitMs = err.retryAfter ? (err.retryAfter + 1) * 1000 : Math.min(2000 * att, 10000);
+                progLabel.textContent = `Chunk ${idx + 1} retry ${att}/6 (waiting ${Math.ceil(waitMs / 1000)}s)…`;
+                await new Promise((r) => setTimeout(r, waitMs));
+              }
+            }
+            if (!uploadedOk) throw lastErr || new Error(`Chunk ${idx + 1} failed`);
+            doneChunks += 1;
+            sessionUploadedBytes += partBlob.size;
+            paintProgress(0);
+          }
+
+          progLabel.textContent = "Verifying Telegram chunks & registering in D1…";
+          const compRes = await fetch("/api/direct-upload/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ job_id: jobId, title, duration: meta.duration, width: meta.width, height: meta.height, batch_id: batchId, video_id: videoId }),
+          });
+          finalData = await compRes.json().catch(() => ({}));
+          if (!compRes.ok || !finalData.ok) {
+            throw new Error(finalData.error || `Complete failed (HTTP ${compRes.status})`);
+          }
+        }
+
+        progBar.style.width = "100%";
+        progLabel.textContent = "Verified & Saved in S.A.G.E Cloud ✓";
+        progStats.textContent = `100% · ${finalData.total_chunks} Chunks`;
+        st.className = "status ok show";
+        st.innerHTML = `Uploaded & VERIFIED ✓ — <a href="${esc(finalData.urls.stream)}" target="_blank" style="color:#fff;text-decoration:underline;">Open Stream Link ↗</a>`;
+        $("du-file").value = "";
+        $("du-title").value = "";
+        loadVault(false);
+      } catch (err) {
+        st.className = "status err show";
+        st.textContent = err?.message || "Direct upload failed";
+      } finally {
+        btn.disabled = false;
+        cancelBtn.classList.add("hidden");
+      }
+    };
 
     checkAuth();
   </script>
