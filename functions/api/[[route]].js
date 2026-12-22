@@ -37,14 +37,35 @@ function clampLeaseMs(rawMs, fallback = DEFAULT_LEASE_MS) {
 const DIRECT_MAX_CHUNK_BYTES = 19 * 1024 * 1024 + 512 * 1024; // 19.5 MB ceiling (under Telegram 20 MB getFile limit)
 const DIRECT_MAX_CHUNKS = 500; // Up to 500 x 16 MB = 8 GB per file!
 
-async function resolveChunkChannelId(env) {
-  const fromEnv = String(env.CHUNK_CHANNEL_ID || env.TG_CHANNEL_ID || env.STORAGE_CHANNEL_ID || "").trim();
-  if (fromEnv) return fromEnv;
+function parseChunkChannelList(raw) {
+  const seen = new Set();
+  const list = [];
+  for (const part of String(raw || "").split(/[,;\s]+/)) {
+    const s = part.trim();
+    if (/^-?\d{5,20}$/.test(s) && !seen.has(s)) {
+      seen.add(s);
+      list.push(s);
+    }
+  }
+  return list;
+}
+
+async function resolveChunkChannelIds(env) {
+  const fromEnv = parseChunkChannelList(env.CHUNK_CHANNEL_ID || env.TG_CHANNEL_ID || env.STORAGE_CHANNEL_ID || "");
+  if (fromEnv.length) return fromEnv;
   try {
     const row = await env.DB.prepare(`SELECT value FROM sage_settings WHERE key = 'chunk_channel_id' LIMIT 1`).first();
-    if (row && row.value) return String(row.value).trim();
+    if (row && row.value) {
+      const parsed = parseChunkChannelList(row.value);
+      if (parsed.length) return parsed;
+    }
   } catch (_) {}
-  return "";
+  return [];
+}
+
+async function resolveChunkChannelId(env) {
+  const list = await resolveChunkChannelIds(env);
+  return list.join(",");
 }
 
 async function telegramSendChunkDocument(botToken, chatId, filename, bytesBuf) {
@@ -1021,10 +1042,11 @@ export async function onRequest(context) {
   if (route === "settings" && request.method === "POST") {
     if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin key required" }, 403);
     const body = await request.json().catch(() => ({}));
-    const ch = String(body.chunk_channel_id || "").trim();
-    if (!ch || !/^-?\d{5,20}$/.test(ch)) {
-      return jsonRes({ ok: false, error: "Invalid Telegram Channel ID (expected numeric ID like -100xxxxxxxxxx)." }, 400);
+    const chList = parseChunkChannelList(body.chunk_channel_id || "");
+    if (!chList.length) {
+      return jsonRes({ ok: false, error: "Invalid Telegram Channel ID (expected numeric ID like -100xxxxxxxxxx, comma-separated for multiple)." }, 400);
     }
+    const ch = chList.join(",");
     await env.DB.prepare(
       `INSERT INTO sage_settings (key, value, updated_at) VALUES ('chunk_channel_id', ?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
@@ -1161,8 +1183,8 @@ export async function onRequest(context) {
       return jsonRes({ ok: false, error: "Upload scope required" }, 403);
     }
     const botToken = String(env.BOT_TOKEN || "").trim();
-    const chunkChannelId = await resolveChunkChannelId(env);
-    if (!botToken || !chunkChannelId) {
+    const chunkChannelIds = await resolveChunkChannelIds(env);
+    if (!botToken || !chunkChannelIds.length) {
       return jsonRes({ ok: false, error: "Direct upload not configured (BOT_TOKEN / CHUNK_CHANNEL_ID missing)." }, 503);
     }
 
@@ -1214,7 +1236,12 @@ export async function onRequest(context) {
     }
 
     const partName = `${job.backup_id}_p${String(chunkIndex).padStart(4, "0")}.bin`;
-    const tg = await telegramSendChunkDocument(botToken, chunkChannelId, partName, rawBuf);
+    const primaryCh = chunkChannelIds[chunkIndex % chunkChannelIds.length];
+    let tg = await telegramSendChunkDocument(botToken, primaryCh, partName, rawBuf);
+    if (!tg.ok && tg.status === 429 && chunkChannelIds.length > 1) {
+      const altCh = chunkChannelIds[(chunkIndex + 1) % chunkChannelIds.length];
+      tg = await telegramSendChunkDocument(botToken, altCh, partName, rawBuf);
+    }
     if (!tg.ok) {
       const extra = tg.retryAfterSec ? { "Retry-After": String(tg.retryAfterSec) } : {};
       return jsonRes({ ok: false, error: tg.error, retryable: tg.status === 429 || tg.status >= 500, retry_after: tg.retryAfterSec || 0 }, tg.status || 502, extra);
