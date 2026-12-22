@@ -237,6 +237,79 @@ export async function onRequest(context) {
     return jsonRes({ ok: true, cleared: "all" });
   }
 
+
+  if (route === "chapter-dispatch" && request.method === "POST") {
+    if (!auth.isAdmin && !(auth.scopes || []).includes("upload")) {
+      return jsonRes({ ok: false, error: "Upload scope or Admin access required." }, 403);
+    }
+    const pat = (env.GITHUB_PAT || "").trim();
+    const repo = cleanRepo(env.GITHUB_REPO);
+    const branch = (env.GITHUB_BRANCH || "main").trim();
+    if (!pat || !repo) {
+      return jsonRes({ ok: false, error: "GITHUB_PAT or GITHUB_REPO is not configured in Cloudflare env vars." }, 500);
+    }
+    const body = await request.json().catch(() => ({}));
+    const batchId = String(body.batch_id || body.batchId || "").trim().slice(0, 80);
+    const subjectId = String(body.subject_id || body.subjectId || "").trim().slice(0, 80);
+    const altSubjectId = String(body.alt_subject_id || body.altSubjectId || "").trim().slice(0, 80);
+    const topicId = String(body.topic_id || body.topicId || "").trim().slice(0, 80);
+    const chapterName = String(body.chapter_name || body.chapterName || "Chapter Backup").trim().slice(0, 120);
+    const rawMode = String(body.mode || "dual").trim().toLowerCase();
+    const mode = ["dual", "chunks_only", "full_only"].includes(rawMode) ? rawMode : "dual";
+    const quality = String(body.quality || "480p").trim().slice(0, 24);
+    const maxPerRun = String(Math.max(1, Math.min(25, Number(body.max_per_run || body.maxPerRun || 8) || 8)));
+    const force = (body.force === true || String(body.force || "").toLowerCase() === "true") ? "true" : "false";
+    const rawVidIds = Array.isArray(body.video_ids || body.videoIds)
+      ? (body.video_ids || body.videoIds).join(",")
+      : String(body.video_ids || body.videoIds || "");
+    const videoIds = rawVidIds.replace(/[^a-zA-Z0-9,_-]/g, "").slice(0, 1800);
+
+    if (!batchId || !subjectId || !topicId) {
+      return jsonRes({ ok: false, error: "batch_id, subject_id, and topic_id are required." }, 400);
+    }
+
+    const ghRes = await fetch(
+      `https://api.github.com/repos/${repo}/actions/workflows/sage-chapter-backup.yml/dispatches`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "SAGE-Cloud-Worker/5.2",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          ref: branch,
+          inputs: {
+            batch_id: batchId,
+            subject_id: subjectId,
+            alt_subject_id: altSubjectId,
+            topic_id: topicId,
+            chapter_name: chapterName,
+            mode,
+            quality,
+            max_per_run: maxPerRun,
+            force,
+            video_ids: videoIds,
+          },
+        }),
+      }
+    );
+
+    if (ghRes.status === 204) {
+      return jsonRes({
+        ok: true,
+        queued: true,
+        chapter_name: chapterName,
+        mode,
+        max_per_run: Number(maxPerRun),
+        actionsUrl: `https://github.com/${repo}/actions/workflows/sage-chapter-backup.yml`,
+      });
+    }
+    const errText = sanitizeDiagText(await ghRes.text(), 300);
+    return jsonRes({ ok: false, error: `GitHub API (${ghRes.status}): ${errText}` }, ghRes.status);
+  }
+
   if (route === "trigger-archiver" && request.method === "POST") {
     if (!auth.isAdmin) return jsonRes({ ok: false, error: "Admin access required." }, 403);
     const pat = (env.GITHUB_PAT || "").trim();
