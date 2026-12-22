@@ -1,0 +1,128 @@
+name: S.A.G.E Cloud Chapter Backup (Admin Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_id:
+        description: "MSM Batch ID"
+        required: true
+        type: string
+      subject_id:
+        description: "Subject ID (batchSubjectId)"
+        required: true
+        type: string
+      alt_subject_id:
+        description: "Optional Alternate Subject ID"
+        required: false
+        default: ""
+        type: string
+      topic_id:
+        description: "Chapter / Topic ID"
+        required: true
+        type: string
+      chapter_name:
+        description: "Chapter Name"
+        required: false
+        default: "Chapter Backup"
+        type: string
+      mode:
+        description: "Upload Mode"
+        required: false
+        default: "dual"
+        type: choice
+        options:
+          - dual
+          - chunks_only
+          - full_only
+      quality:
+        description: "Target Quality"
+        required: false
+        default: "480p"
+        type: string
+      max_per_run:
+        description: "Max lectures per run (safe default: 8)"
+        required: false
+        default: "8"
+        type: string
+      force:
+        description: "Force overwrite already backed-up lectures"
+        required: false
+        default: "false"
+        type: string
+      video_ids:
+        description: "Optional comma-separated Video IDs subset"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+# Shared concurrency group with sage-auto-archiver-cron (cancel-in-progress: false)
+# so cron & chapter bulk backup NEVER collide on Telegram channels!
+concurrency:
+  group: sage-auto-archiver-cron
+  cancel-in-progress: false
+
+jobs:
+  chapter-backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+
+    steps:
+      - name: Checkout Archiver Scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            scripts/
+
+      - name: Setup Python 3.11
+        id: py
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore Pinned Python Venv Cache
+        id: cache-venv
+        uses: actions/cache@v4
+        with:
+          path: /tmp/sage-venv
+          key: sage-mtproto-venv-${{ runner.os }}-${{ steps.py.outputs.python-version }}-${{ hashFiles('scripts/requirements.txt') }}
+
+      - name: Install Pinned Dependencies & FFmpeg
+        run: |
+          if [ "${{ steps.cache-venv.outputs.cache-hit }}" != "true" ] || [ ! -x /tmp/sage-venv/bin/python ]; then
+            python -m venv /tmp/sage-venv
+            /tmp/sage-venv/bin/pip install --no-cache-dir --disable-pip-version-check --no-input -q -r scripts/requirements.txt
+          else
+            echo "Pinned venv restored from cache."
+          fi
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          command -v ffprobe >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+
+      - name: Run Sequential Chapter Backup (3-Channel Safe Pacing)
+        env:
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_ARCHIVER_STRING_SESSION || secrets.TG_STRING_SESSION }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHUNK_CHANNEL_ID: ${{ secrets.CHUNK_CHANNEL_ID }}
+          FULL_VIDEO_CHANNEL_ID: ${{ secrets.FULL_VIDEO_CHANNEL_ID }}
+          SAGE_CLOUD_URL: ${{ secrets.SAGE_CLOUD_URL }}
+          SAGE_ADMIN_KEY: ${{ secrets.SAGE_ADMIN_KEY }}
+          MSM_ORIGIN: ${{ secrets.MSM_ORIGIN }}
+          MSM_RELAY_KEY: ${{ secrets.MSM_RELAY_KEY }}
+          PROXY_BASE: ${{ secrets.PROXY_BASE }}
+          CHAPTER_BATCH_ID: ${{ github.event.inputs.batch_id }}
+          CHAPTER_SUBJECT_ID: ${{ github.event.inputs.subject_id }}
+          CHAPTER_ALT_SUBJECT_ID: ${{ github.event.inputs.alt_subject_id }}
+          CHAPTER_TOPIC_ID: ${{ github.event.inputs.topic_id }}
+          CHAPTER_NAME: ${{ github.event.inputs.chapter_name }}
+          UPLOAD_MODE: ${{ github.event.inputs.mode || 'dual' }}
+          TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
+          MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '8' }}
+          FORCE_REUPLOAD: ${{ github.event.inputs.force || 'false' }}
+          CHAPTER_VIDEO_IDS: ${{ github.event.inputs.video_ids }}
+          SOFT_TIME_BUDGET_SEC: "2700"
+          INTER_LECTURE_COOLDOWN_SEC: "15"
+        run: /tmp/sage-venv/bin/python -u scripts/chapter_archiver.py
