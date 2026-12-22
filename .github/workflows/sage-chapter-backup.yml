@@ -58,10 +58,10 @@ on:
 permissions:
   contents: read
 
-# Shared concurrency group with sage-auto-archiver-cron (cancel-in-progress: false)
-# so cron & chapter bulk backup NEVER collide on Telegram channels!
+# Dedicated concurrency group so manual chapter backups queue 1-by-1
+# WITHOUT blocking sage-auto-archiver-cron from catching live DVR windows!
 concurrency:
-  group: sage-auto-archiver-cron
+  group: sage-chapter-backup-manual
   cancel-in-progress: false
 
 jobs:
