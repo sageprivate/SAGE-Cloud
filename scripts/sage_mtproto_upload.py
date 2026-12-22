@@ -610,7 +610,7 @@ class AdaptiveFetcher:
                             recommendation="Retry segment download."
                         ))
                     return status, (raw.decode("utf-8", errors="replace") if as_text else raw), res.headers
-                return status, (await res.text())[:240], res.headers
+                return status, (await res.text())[:360], res.headers
 
         if kind == "curl":
             profile = TLS_PROFILES[int(time.time()) % len(TLS_PROFILES)]
@@ -693,7 +693,7 @@ class AdaptiveFetcher:
                     ))
                 return status, (raw.decode("utf-8", errors="replace") if as_text else raw), res.headers
             try:
-                err_txt = (await res.text())[:240]
+                err_txt = (await res.text())[:360]
             except Exception:
                 err_txt = ""
             return status, err_txt, res.headers
@@ -730,20 +730,21 @@ class AdaptiveFetcher:
             elif is_seg_chunk:
                 decoded_host = extract_target_host(decoded_seg_url)
                 seg_routes: list[dict] = []
-                # 1. Prioritize authorized MSM Study Cloudflare Edge Bridge (POST /g/dl-proxy):
-                #    - First with original signed URL (same contract as working player/downloader)
-                #    - Second with decoded CDN URL (bypasses flaky upstream if direct CDN allows CF Edge)
+                # 1. Direct 1-hop Authorized Mumbai Relay (PROXY_BASE + X-MSM-Relay-Key) for geo-locked ?seg= chunks
+                if self.proxy_base:
+                    if target_host not in self.blocked_proxy_hosts:
+                        seg_routes.append({"name": "seg-proxy-orig", "kind": "aio", "url_override": signed, "proxy": self.proxy_base})
+                    if decoded_seg_url != signed and decoded_host not in self.blocked_proxy_hosts:
+                        seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
+                # 2. Authorized MSM Study Edge Bridge (POST /g/dl-proxy) fallback
                 if self.msm_origin and self.relay_key:
                     seg_routes.append({"name": "msm-edge-bridge-orig", "kind": "msm_dl_proxy", "url_override": signed, "proxy": ""})
                     if decoded_seg_url != signed:
                         seg_routes.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "url_override": decoded_seg_url, "proxy": ""})
-                # 2. Direct CDN / origin fallback
+                # 3. Direct CDN / origin fallback
                 seg_routes.append({"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""})
                 if signed != decoded_seg_url:
                     seg_routes.append({"name": "seg-origin", "kind": "aio", "url_override": signed, "proxy": ""})
-                # 3. External PROXY_BASE only if this host hasn't already returned 403 Host Not Allowed
-                if self.proxy_base and decoded_host not in self.blocked_proxy_hosts:
-                    seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
                 if self.preferred_route:
                     pref = [x for x in seg_routes if x["name"] == self.preferred_route]
                     rest = [x for x in seg_routes if x["name"] != self.preferred_route]
@@ -788,10 +789,10 @@ class AdaptiveFetcher:
                             body_json = None
 
                     raw_body_str = str(body or "")
-                    short_msg = redact_secrets(
-                        str((body_json or {}).get("error") or (body_json or {}).get("message") or raw_body_str).replace("\n", " ").strip(),
-                        90,
-                    )
+                    err_part = str((body_json or {}).get("error") or (body_json or {}).get("message") or raw_body_str).replace("\n", " ").strip()
+                    diag_part = str((body_json or {}).get("diag") or "").replace("\n", " ").strip()
+                    combined_msg = f"{err_part} [{diag_part}]" if (diag_part and diag_part not in err_part) else err_part
+                    short_msg = redact_secrets(combined_msg, 260)
                     route_diags.append(f"{r['name']}:{status}[{short_msg}]" if short_msg else f"{r['name']}:{status}")
 
                     # Cache proxy host-allowlist denials so we skip seg-proxy on all remaining segments
