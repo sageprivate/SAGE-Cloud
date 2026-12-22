@@ -2,7 +2,7 @@ export const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, DELETE, OPTIONS, HEAD",
   "Access-Control-Allow-Headers": "Content-Type, X-Sage-Key, Authorization, Range, X-Job-Id, X-Chunk-Index, X-Byte-Start, X-Byte-End, X-File-Name",
-  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, X-Sage-Cache, X-Sage-Mode",
+  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Disposition, ETag, Server-Timing, X-Sage-Cache, X-Sage-Mode, X-Sage-Timing, X-Sage-Tg-Calls",
 };
 
 export const BACKUP_STATES = Object.freeze([
