@@ -2342,6 +2342,22 @@ def compute_sha256(path: str) -> str:
 #   - 15-30 MB/s over HTTPS (15 chunks = ~25-35s total!)
 #   - ZERO TG_STRING_SESSION usage, ZERO forwardMessage/deleteMessage!
 # ============================================================================
+def parse_chunk_channels(raw_channels: str) -> list[str]:
+    """Parse 1 or more comma/space/newline-separated Telegram channel IDs (e.g. -100111,-100222,-100333)."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for tok in re.split(r"[,;\s]+", str(raw_channels or "").strip()):
+        s = tok.strip()
+        if not s:
+            continue
+        if re.match(r"^-?\d{5,20}$", s):
+            norm = str(int(s))
+            if norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+    return out
+
+
 async def upload_chunks_via_bot_api(
     http: Any,
     bot_token: str,
@@ -2355,17 +2371,33 @@ async def upload_chunks_via_bot_api(
     chunk_size: int = CHUNK_SIZE,
     lease_mgr: LeaseManager | None = None,
 ) -> tuple[list[dict], int]:
+    channels = parse_chunk_channels(chunk_channel)
+    if not channels:
+        raise PipelineError(ErrorDiagnostic(
+            stage="chunk_upload", provider="config", http_status=None,
+            category=ErrorCategory.VALIDATION_ERROR, retry_count=0, retryable=False,
+            retry_delay_sec=0.0, request_id=new_request_id("cfg"),
+            message="Invalid CHUNK_CHANNEL_ID (expected numeric Telegram channel ID like -100xxxxxxxxxx).",
+            recommendation="Check CHUNK_CHANNEL_ID secret (comma-separated for multiple channels)."
+        ))
+
     total_chunks = math.ceil(file_size / chunk_size)
     base_url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
     reusable = {int(k): v for k, v in (reusable_chunks or {}).items() if 0 <= int(k) < total_chunks}
     reused_count = len(reusable)
+    num_ch = len(channels)
+    eff_workers = min(max(BOT_CHUNK_CONCURRENCY, num_ch), 4, max(1, total_chunks))
+    # Telegram allows ~20 msg/min per channel (1 msg / 3.0s). Keep polite 3.2s per-channel gap on real videos (>=1 MB)
+    # when multiple channels or >16 chunks are uploaded so bulk chapter backups hit ZERO FloodWait!
+    per_ch_gap_sec = 3.2 if (file_size >= 1024 * 1024 and (num_ch > 1 or total_chunks > 16)) else 0.0
     log(
         f"[Chunks] Preparing {total_chunks} chunks ({fmt_bytes(file_size)}) via Telegram Bot API "
-        f"({BOT_CHUNK_CONCURRENCY}x workers, reusing {reused_count} verified checkpoints)..."
+        f"({eff_workers}x workers across {num_ch} channel{'s' if num_ch > 1 else ''}, reusing {reused_count} verified checkpoints)..."
     )
 
-    sem = asyncio.Semaphore(BOT_CHUNK_CONCURRENCY)
-    flood_until = {"ts": 0.0}
+    sem = asyncio.Semaphore(eff_workers)
+    ch_next_ok: dict[str, float] = {ch: 0.0 for ch in channels}
+    ch_gate_lock = asyncio.Lock()
     results: list[dict | None] = [None] * total_chunks
     for idx, ck in reusable.items():
         if 0 <= idx < total_chunks:
@@ -2380,6 +2412,19 @@ async def upload_chunks_via_bot_api(
             }
 
     t_all = time.time()
+
+    async def reserve_channel_slot(pref_slot: int) -> tuple[str, int, float]:
+        """Pick preferred round-robin channel if ready, else earliest-ready channel, and reserve its next polite slot."""
+        async with ch_gate_lock:
+            now = time.time()
+            order = [(pref_slot + off) % num_ch for off in range(num_ch)]
+            best_slot = min(order, key=lambda si: max(now, ch_next_ok[channels[si]]))
+            ch_id = channels[best_slot]
+            ready_at = max(now, ch_next_ok[ch_id])
+            wait_s = max(0.0, ready_at - now)
+            if per_ch_gap_sec > 0.0:
+                ch_next_ok[ch_id] = ready_at + per_ch_gap_sec
+            return ch_id, best_slot, wait_s
 
     async def upload_one(idx: int):
         if results[idx] is not None:
@@ -2415,20 +2460,21 @@ async def upload_chunks_via_bot_api(
 
             t_ch = time.time()
             max_attempts = 8
+            pref_slot = idx % num_ch
             for attempt in range(max_attempts):
-                now = time.time()
-                if flood_until["ts"] > now:
-                    await asyncio.sleep(flood_until["ts"] - now)
+                target_ch, slot_idx, pace_wait = await reserve_channel_slot((pref_slot + attempt) % num_ch)
+                if pace_wait > 0.01:
+                    await asyncio.sleep(pace_wait)
 
                 if aiohttp is not None:
                     form = aiohttp.FormData()
-                    form.add_field("chat_id", str(int(chunk_channel)))
+                    form.add_field("chat_id", target_ch)
                     form.add_field("caption", caption)
                     form.add_field("disable_notification", "true")
                     form.add_field("document", data, filename=cname, content_type="application/octet-stream")
                 else:
                     form = {
-                        "chat_id": str(int(chunk_channel)),
+                        "chat_id": target_ch,
                         "caption": caption,
                         "disable_notification": "true",
                         "document": data,
@@ -2473,14 +2519,23 @@ async def upload_chunks_via_bot_api(
                                 await job_tracker.record_chunk(meta)
                             results[idx] = meta
                             spd = c_len / max(0.1, time.time() - t_ch)
-                            log(f"  [Chunk {idx + 1}/{total_chunks}] Uploaded & Checkpointed ({fmt_bytes(c_len)} · {fmt_bytes(spd)}/s)")
+                            ch_tag = f" [Ch {slot_idx + 1}/{num_ch}]" if num_ch > 1 else ""
+                            log(f"  [Chunk {idx + 1}/{total_chunks}]{ch_tag} Uploaded & Checkpointed ({fmt_bytes(c_len)} · {fmt_bytes(spd)}/s)")
                             await asyncio.sleep(0.05)
                             return
 
                         retry_after = (jd.get("parameters") or {}).get("retry_after")
                         if resp.status == 429 or retry_after:
                             wait_s = parse_retry_after(resp.headers, jd, default_sec=6.0, max_sec=120.0)
-                            flood_until["ts"] = max(flood_until["ts"], time.time() + wait_s)
+                            async with ch_gate_lock:
+                                ch_next_ok[target_ch] = max(ch_next_ok[target_ch], time.time() + wait_s)
+                                has_other_ready = any(
+                                    c != target_ch and ch_next_ok[c] <= time.time() + 1.0
+                                    for c in channels
+                                )
+                            if has_other_ready:
+                                log(f"  [Bot FloodWait] Ch {slot_idx + 1}/{num_ch} cooling {wait_s:.0f}s — shifting Chunk {idx + 1}/{total_chunks} to free channel...")
+                                continue
                             log(f"  [Bot FloodWait] Chunk {idx + 1}/{total_chunks} pausing {wait_s:.1f}s (coordinated)...")
                             await asyncio.sleep(wait_s)
                             continue
