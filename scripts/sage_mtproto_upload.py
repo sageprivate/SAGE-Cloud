@@ -550,7 +550,14 @@ class AdaptiveFetcher:
             final_u = ""
         if not final_u and hasattr(res, "headers") and hasattr(res.headers, "get"):
             final_u = str(res.headers.get("X-MSM-Final-Url") or res.headers.get("X-Final-Url") or "").strip()
-        effective_u = unwrap_proxy_url(final_u or fallback_url)
+        raw_eff = final_u or fallback_url
+        if self.proxy_base and raw_eff.startswith(self.proxy_base + "/"):
+            stripped_eff = raw_eff[len(self.proxy_base) + 1:].lstrip("/")
+            if re.match(r"^https?://", stripped_eff, re.I):
+                raw_eff = stripped_eff
+            elif re.match(r"^[a-z0-9.-]+\.[a-z]{2,}/", stripped_eff, re.I):
+                raw_eff = f"https://{stripped_eff}"
+        effective_u = unwrap_proxy_url(raw_eff)
         eff_host = extract_target_host(effective_u)
         self.last_final_url = effective_u
 
@@ -654,7 +661,7 @@ class AdaptiveFetcher:
                 err_txt = (c_resp.text[:240] if getattr(c_resp, "text", None) else "")
                 return status, err_txt, c_hdrs
 
-        use_proxy = bool(r["proxy"]) and not is_relay_target
+        use_proxy = bool(r["proxy"]) and (bool(r.get("force_proxy")) or not is_relay_target)
         req_url = (
             f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
             if use_proxy
@@ -691,7 +698,10 @@ class AdaptiveFetcher:
                         retry_delay_sec=1.5, request_id=new_request_id("seg"), message=len_err,
                         recommendation="Re-fetch truncated segment."
                     ))
-                return status, (raw.decode("utf-8", errors="replace") if as_text else raw), res.headers
+                decoded_out = raw.decode("utf-8", errors="replace") if as_text else raw
+                if as_text and r.get("require_m3u8") and not str(decoded_out).lstrip().startswith("#EXTM3U"):
+                    return 502, str(decoded_out)[:360], res.headers
+                return status, decoded_out, res.headers
             try:
                 err_txt = (await res.text())[:360]
             except Exception:
@@ -727,6 +737,35 @@ class AdaptiveFetcher:
 
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
+                # Geo-Resilient Fallback: if /g/relay-fetch fails on US CF PoP, hit StudyParcham /api/fetch directly via Mumbai PROXY_BASE!
+                if as_text and is_msm_relay_path and self.proxy_base:
+                    try:
+                        q_map = parse_qs(parsed_t.query, keep_blank_values=False)
+                        b_id = (q_map.get("batchId") or [""])[0].strip()
+                        v_id = (q_map.get("videoId") or [""])[0].strip()
+                        t_id = (q_map.get("topicId") or [""])[0].strip()
+                        hex24 = re.compile(r"^[a-f0-9]{24}$", re.I)
+                        if hex24.match(b_id) and hex24.match(v_id):
+                            sub_cands = []
+                            for sk in ("subjectId", "altSubjectId"):
+                                sv = (q_map.get(sk) or [""])[0].strip()
+                                if hex24.match(sv) and sv not in sub_cands:
+                                    sub_cands.append(sv)
+                            for sv in sub_cands:
+                                sp_params = [("batchId", b_id), ("subjectId", sv), ("videoId", v_id)]
+                                if t_id:
+                                    sp_params.append(("topicId", t_id))
+                                sp_direct = f"https://pw.studyparcham.in/api/fetch?{urlencode(sp_params)}"
+                                route_list.append({
+                                    "name": f"mumbai-sp-fetch-{sv[:6]}",
+                                    "kind": "aio",
+                                    "url_override": sp_direct,
+                                    "proxy": self.proxy_base,
+                                    "force_proxy": True,
+                                    "require_m3u8": True,
+                                })
+                    except Exception:
+                        pass
             elif is_seg_chunk:
                 decoded_host = extract_target_host(decoded_seg_url)
                 seg_routes: list[dict] = []
@@ -830,7 +869,7 @@ class AdaptiveFetcher:
                         self._trigger_cooldown(diag.retry_delay_sec, diag.format_line())
                     if status in (403, 429, 500, 502, 503, 504):
                         continue
-                    if status in (400, 404, 410) and is_relay_target:
+                    if status in (400, 404, 410) and is_relay_target and r is route_list[-1]:
                         break
                 except PipelineError as pe:
                     route_diags.append(f"{r['name']}:{pe.diag.http_status or '-'}[{pe.diag.category.value}]")
