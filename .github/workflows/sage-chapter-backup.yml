@@ -97,8 +97,17 @@ jobs:
           else
             echo "Pinned venv restored from cache."
           fi
-          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          command -v ffprobe >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            echo "Installing ffmpeg (timeout 180s + retries)..."
+            APT_OPTS="-o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=3 -o DPkg::Lock::Timeout=30"
+            if ! sudo timeout 180 env DEBIAN_FRONTEND=noninteractive bash -c "apt-get $APT_OPTS update && apt-get $APT_OPTS install -y --no-install-recommends ffmpeg"; then
+              echo "First apt attempt failed/timed out — cleaning lists and retrying once..."
+              sudo rm -rf /var/lib/apt/lists/*
+              sudo timeout 180 env DEBIAN_FRONTEND=noninteractive bash -c "apt-get $APT_OPTS update --fix-missing && apt-get $APT_OPTS install -y --no-install-recommends ffmpeg"
+            fi
+          else
+            echo "ffmpeg & ffprobe already available."
+          fi
 
       - name: Run Sequential Chapter Backup (3-Channel Safe Pacing)
         env:
