@@ -156,11 +156,14 @@ async def fetch_job_planner_state(
                 for j in (data.get("jobs") or []):
                     ek = str(j.get("ext_key") or "").strip()
                     detail_low = str(j.get("failure_detail") or j.get("last_error") or "").lower()
-                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older /g/relay-fetch HTTP 400 or /g/dl-proxy 403 bug
+                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older /g/relay-fetch, /g/dl-proxy, or streamvideo.co.in WAF 403
                     if (
                         "upstream /api/fetch" in detail_low
                         or "temporarily unavailable" in detail_low
                         or "direct-clean:403" in detail_low
+                        or "streamvideo.co.in" in detail_low
+                        or "akkistudyx.in" in detail_low
+                        or "direct_probe" in detail_low
                     ):
                         if ek and ek not in resumable and unblocked_out is not None:
                             unblocked_out.add(ek)

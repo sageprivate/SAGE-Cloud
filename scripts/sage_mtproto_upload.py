@@ -3152,6 +3152,22 @@ async def run_upload_job(
             subject_id=subject_id,
         )
 
+        # Guard against Cloudflare-WAF origin-locked hosts (streamvideo.co.in / akkistudyx.in) that always 403 from GitHub Actions:
+        # automatically reroute them to authorized MSM_ORIGIN/g/relay-fetch when batch+video IDs are known!
+        src_host_check = extract_target_host(source_url)
+        if (
+            msm_origin_env
+            and msm_relay_key
+            and ext_batch_id
+            and ext_video_id
+            and any(h in src_host_check for h in ("streamvideo.co.in", "akkistudyx.in"))
+        ):
+            rf_params = [("batchId", ext_batch_id), ("videoId", ext_video_id)]
+            if subject_id and subject_id.strip().upper() != "ABC":
+                rf_params.append(("subjectId", subject_id.strip()))
+            source_url = f"{msm_origin_env.rstrip('/')}/g/relay-fetch?{urlencode(rf_params)}"
+            log(f"  [WAF-Guard] Rerouted origin-locked host ({src_host_check}) -> /g/relay-fetch")
+
         src_low = source_url.lower()
         is_dash = ".mpd" in src_low or bool(parse_clear_keys(clear_keys_raw))
         is_hls = (not is_dash) and (
@@ -3191,10 +3207,34 @@ async def run_upload_job(
                 skip_remux=skip_direct_remux,
             )
         else:
-            mp4_path, dl_meta = await download_direct_to_mp4(
-                http, source_url, work_dir, skip_remux=skip_direct_remux
-            )
-            chosen_q = quality
+            try:
+                mp4_path, dl_meta = await download_direct_to_mp4(
+                    http, source_url, work_dir, skip_remux=skip_direct_remux
+                )
+                chosen_q = quality
+            except PipelineError as direct_err:
+                if (
+                    direct_err.diag.http_status in (401, 403)
+                    and msm_origin_env
+                    and msm_relay_key
+                    and ext_batch_id
+                    and ext_video_id
+                    and "/g/relay-fetch" not in src_low
+                ):
+                    rf_params = [("batchId", ext_batch_id), ("videoId", ext_video_id)]
+                    if subject_id and subject_id.strip().upper() != "ABC":
+                        rf_params.append(("subjectId", subject_id.strip()))
+                    fallback_hls_url = f"{msm_origin_env.rstrip('/')}/g/relay-fetch?{urlencode(rf_params)}"
+                    log(f"  [Direct-403 Fallback] Direct probe blocked ({direct_err.diag.provider}) -> switching to /g/relay-fetch HLS...")
+                    mp4_path, chosen_q, dl_meta = await download_hls_to_mp4(
+                        http, fallback_hls_url, quality, work_dir,
+                        proxy_base=proxy_base, start_hint=start_hint,
+                        relay_key=msm_relay_key, msm_origin=msm_origin_env,
+                        batch_id=ext_batch_id, video_id=ext_video_id, subject_id=subject_id,
+                        skip_remux=skip_direct_remux,
+                    )
+                else:
+                    raise
 
         report.source_type = dl_meta.get("source_type", "direct")
         report.segments_ok = int(dl_meta.get("segments_ok") or 0)
