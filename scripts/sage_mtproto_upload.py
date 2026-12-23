@@ -680,11 +680,12 @@ class AdaptiveFetcher:
                 headers["Origin"] = r["origin"]
 
         self.last_dl_route = ""
+        eff_to = int(r.get("timeout_override") or (min(max(timeout_sec, 22), 35) if (use_proxy and as_text) else (max(timeout_sec, 45) if use_proxy else timeout_sec)))
         async with self.session.get(
             req_url,
             headers=headers,
             allow_redirects=True,
-            timeout=_make_timeout(max(timeout_sec, 45) if use_proxy else timeout_sec, sock_connect=15, sock_read=max(timeout_sec, 45)),
+            timeout=_make_timeout(eff_to, sock_connect=12, sock_read=eff_to),
         ) as res:
             status = int(res.status)
             if status in (200, 206):
@@ -727,7 +728,7 @@ class AdaptiveFetcher:
         is_relay_target = bool(self.relay_key and (is_msm_relay_path or (self.relay_host and target_host == self.relay_host and not is_seg_chunk)))
         is_cf_target = "cloudfront.net" in target_host
 
-        eff_retries = min(retries, 2) if (is_seg_chunk and self.msm_origin and self.relay_key) else retries
+        eff_retries = min(retries, 2) if ((is_seg_chunk and self.msm_origin and self.relay_key) or (is_relay_target and as_text)) else retries
         for attempt in range(eff_retries):
             await self._wait_cooldown()
             if self.throttle_level >= 2:
@@ -763,6 +764,7 @@ class AdaptiveFetcher:
                                     "proxy": self.proxy_base,
                                     "force_proxy": True,
                                     "require_m3u8": True,
+                                    "timeout_override": 22,
                                 })
                     except Exception:
                         pass
@@ -798,7 +800,10 @@ class AdaptiveFetcher:
             route_diags: list[str] = []
             primary_diag: ErrorDiagnostic | None = None
 
+            proxy_auth_failed = False
             for r in route_list:
+                if proxy_auth_failed and bool(r.get("proxy")):
+                    continue
                 req_id = new_request_id("fch")
                 eff_url = r.get("url_override") or signed
                 eff_host = extract_target_host(eff_url)
@@ -831,13 +836,19 @@ class AdaptiveFetcher:
                     err_part = str((body_json or {}).get("error") or (body_json or {}).get("message") or raw_body_str).replace("\n", " ").strip()
                     diag_part = str((body_json or {}).get("diag") or "").replace("\n", " ").strip()
                     combined_msg = f"{err_part} [{diag_part}]" if (diag_part and diag_part not in err_part) else err_part
-                    short_msg = redact_secrets(combined_msg, 260)
+                    per_route_cap = 110 if len(route_list) > 1 else 240
+                    short_msg = redact_secrets(combined_msg, per_route_cap)
                     route_diags.append(f"{r['name']}:{status}[{short_msg}]" if short_msg else f"{r['name']}:{status}")
 
-                    # Cache proxy host-allowlist denials so we skip seg-proxy on all remaining segments
-                    if is_ext_proxy_route and status == 403 and any(k in raw_body_str.lower() for k in ("host not allowed", "host not permitted")):
+                    # Cache proxy host-allowlist OR relay-key denials so we skip remaining proxy routes
+                    # WITHOUT skipping non-proxy fallbacks (msm-edge-bridge / direct)!
+                    low_body = raw_body_str.lower()
+                    if is_ext_proxy_route and status == 403 and any(k in low_body for k in ("host not allowed", "host not permitted", "unauthorized relay")):
                         if eff_host:
                             self.blocked_proxy_hosts.add(eff_host)
+                        if "unauthorized relay" in low_body:
+                            proxy_auth_failed = True
+                            continue
 
                     diag = classify_http_error(
                         stage=stage,
