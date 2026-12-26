@@ -632,7 +632,7 @@ class AdaptiveFetcher:
                 if r.get("sec_fetch", True):
                     c_headers["Sec-Fetch-Dest"] = "empty"
                     c_headers["Sec-Fetch-Mode"] = "cors"
-                    c_headers["Sec-Fetch-Site"] = "cross-site"
+                    c_headers["Sec-Fetch-Site"] = str(r.get("sec_fetch_site") or "cross-site")
                 if r.get("referer"):
                     c_headers["Referer"] = r["referer"]
                 if r.get("origin"):
@@ -771,18 +771,51 @@ class AdaptiveFetcher:
             elif is_seg_chunk:
                 decoded_host = extract_target_host(decoded_seg_url)
                 seg_routes: list[dict] = []
-                # 1. Direct 1-hop Authorized Mumbai Relay (PROXY_BASE + X-MSM-Relay-Key) for geo-locked ?seg= chunks
+                # 1. Direct 1-hop Authorized Relay (PROXY_BASE + X-MSM-Relay-Key) for geo-locked ?seg= chunks
                 if self.proxy_base:
                     if target_host not in self.blocked_proxy_hosts:
                         seg_routes.append({"name": "seg-proxy-orig", "kind": "aio", "url_override": signed, "proxy": self.proxy_base})
                     if decoded_seg_url != signed and decoded_host not in self.blocked_proxy_hosts:
                         seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
-                # 2. Authorized MSM Study Edge Bridge (POST /g/dl-proxy) fallback
+                # 2. Real Chrome-TLS (curl_cffi) WAF-bypass routes (same-origin StudyParcham + decoded CDN)
+                if HAS_CURL_CFFI:
+                    if signed != decoded_seg_url:
+                        sp_orig = f"{parsed_t.scheme}://{parsed_t.netloc}" if parsed_t.netloc else "https://pw.studyparcham.in"
+                        seg_routes.append({
+                            "name": "seg-curl-origin",
+                            "kind": "curl",
+                            "url_override": signed,
+                            "proxy": "",
+                            "referer": f"{sp_orig}/video",
+                            "origin": "",
+                            "sec_fetch": True,
+                            "sec_fetch_site": "same-origin",
+                        })
+                    seg_routes.append({
+                        "name": "seg-curl-direct",
+                        "kind": "curl",
+                        "url_override": decoded_seg_url,
+                        "proxy": "",
+                        "referer": "https://www.pw.live/",
+                        "origin": "https://www.pw.live",
+                        "sec_fetch": True,
+                        "sec_fetch_site": "cross-site",
+                    })
+                    seg_routes.append({
+                        "name": "seg-curl-clean",
+                        "kind": "curl",
+                        "url_override": decoded_seg_url,
+                        "proxy": "",
+                        "referer": "",
+                        "origin": "",
+                        "sec_fetch": False,
+                    })
+                # 3. Authorized MSM Study Edge Bridge (POST /g/dl-proxy) fallback
                 if self.msm_origin and self.relay_key:
                     seg_routes.append({"name": "msm-edge-bridge-orig", "kind": "msm_dl_proxy", "url_override": signed, "proxy": ""})
                     if decoded_seg_url != signed:
                         seg_routes.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "url_override": decoded_seg_url, "proxy": ""})
-                # 3. Direct CDN / origin fallback
+                # 4. Direct aiohttp CDN / origin fallback
                 seg_routes.append({"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""})
                 if signed != decoded_seg_url:
                     seg_routes.append({"name": "seg-origin", "kind": "aio", "url_override": signed, "proxy": ""})
@@ -843,10 +876,13 @@ class AdaptiveFetcher:
                     # Cache proxy host-allowlist OR relay-key denials so we skip remaining proxy routes
                     # WITHOUT skipping non-proxy fallbacks (msm-edge-bridge / direct)!
                     low_body = raw_body_str.lower()
-                    if is_ext_proxy_route and status == 403 and any(k in low_body for k in ("host not allowed", "host not permitted", "unauthorized relay")):
-                        if eff_host:
+                    if is_ext_proxy_route and (
+                        (status == 402 and ("deployment_disabled" in low_body or "payment required" in low_body))
+                        or (status == 403 and any(k in low_body for k in ("host not allowed", "host not permitted", "unauthorized relay")))
+                    ):
+                        if eff_host and status == 403:
                             self.blocked_proxy_hosts.add(eff_host)
-                        if "unauthorized relay" in low_body:
+                        if status == 402 or "unauthorized relay" in low_body:
                             proxy_auth_failed = True
                             continue
 

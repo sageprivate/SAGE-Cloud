@@ -156,7 +156,7 @@ async def fetch_job_planner_state(
                 for j in (data.get("jobs") or []):
                     ek = str(j.get("ext_key") or "").strip()
                     detail_low = str(j.get("failure_detail") or j.get("last_error") or "").lower()
-                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older /g/relay-fetch, /g/dl-proxy, or streamvideo.co.in WAF 403
+                    # Auto-unblock lectures falsely marked FAILED_PERMANENT by older relay/proxy outages (Vercel 402, Render Invalid Origin, WAF 403)
                     if (
                         "upstream /api/fetch" in detail_low
                         or "temporarily unavailable" in detail_low
@@ -164,6 +164,13 @@ async def fetch_job_planner_state(
                         or "streamvideo.co.in" in detail_low
                         or "akkistudyx.in" in detail_low
                         or "direct_probe" in detail_low
+                        or "deployment_disabled" in detail_low
+                        or "payment required" in detail_low
+                        or "invalid origin" in detail_low
+                        or "seg-proxy-orig:403" in detail_low
+                        or "seg-proxy-orig:402" in detail_low
+                        or "seg-proxy:403" in detail_low
+                        or "msm-edge-bridge-orig:403" in detail_low
                     ):
                         if ek and ek not in resumable and unblocked_out is not None:
                             unblocked_out.add(ek)
