@@ -41,7 +41,7 @@ from sage_mtproto_upload import (  # noqa: E402
 from sage_reliability import redact_secrets  # noqa: E402
 
 SOFT_TIME_BUDGET_SEC = int(os.environ.get("SOFT_TIME_BUDGET_SEC", "2700") or "2700")
-INTER_LECTURE_COOLDOWN_SEC = int(os.environ.get("INTER_LECTURE_COOLDOWN_SEC", "15") or "15")
+INTER_LECTURE_COOLDOWN_SEC = int(os.environ.get("INTER_LECTURE_COOLDOWN_SEC", "5") or "5")
 
 
 def _timeout(total: float, sock_connect: float | None = None, sock_read: float | None = None):

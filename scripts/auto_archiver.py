@@ -494,7 +494,7 @@ async def main():
                         "error": redact_secrets(err, 180),
                     })
                 if i + 1 < len(planned_items):
-                    await asyncio.sleep(6)
+                    await asyncio.sleep(4)
         finally:
             if pool is not None:
                 await pool.close()

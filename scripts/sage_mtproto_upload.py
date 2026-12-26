@@ -95,6 +95,7 @@ BOT_CHUNK_CONCURRENCY = 3
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024
 DIRECT_RANGE_WORKERS = 4
 HLS_BASE_WORKERS = 8
+HLS_BIG_CHUNK_WORKERS = max(2, min(8, int(os.environ.get("HLS_BIG_CHUNK_WORKERS", "6") or "6")))
 SAGE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 TLS_PROFILES = ("chrome124", "chrome120", "chrome")
 
@@ -1337,7 +1338,7 @@ async def download_hls_to_mp4(
         ))
 
     is_big_chunk_mode = total <= 220 or is_dynamic_fetch_url
-    active_workers = min(4 if is_big_chunk_mode else HLS_BASE_WORKERS, total)
+    active_workers = min(HLS_BIG_CHUNK_WORKERS if is_big_chunk_mode else HLS_BASE_WORKERS, total)
     seg_timeout_sec = 90 if is_big_chunk_mode else 35
     log_step = 15 if total <= 220 else 200
     log(
@@ -1477,7 +1478,7 @@ async def download_hls_to_mp4(
                 if queue.empty():
                     break
                 continue
-            if fetcher.throttle_level == 1 and wid >= (2 if is_big_chunk_mode else 4):
+            if fetcher.throttle_level == 1 and wid >= (3 if is_big_chunk_mode else 4):
                 await asyncio.sleep(0.2)
                 if queue.empty():
                     break
@@ -2004,7 +2005,7 @@ async def download_dash_to_mp4(
                 else:
                     q.put_nowait((idx, su))
 
-            workers_n = min(4 if total <= 220 else HLS_BASE_WORKERS, max(1, total))
+            workers_n = min(HLS_BIG_CHUNK_WORKERS if total <= 220 else HLS_BASE_WORKERS, max(1, total))
             seg_to = 60 if total <= 220 else 30
             log_step = 25 if total <= 220 else 200
 
@@ -2507,9 +2508,14 @@ async def upload_chunks_via_bot_api(
     reused_count = len(reusable)
     num_ch = len(channels)
     eff_workers = min(max(BOT_CHUNK_CONCURRENCY, num_ch), 4, max(1, total_chunks))
-    # Telegram allows ~20 msg/min per channel (1 msg / 3.0s). Keep polite 3.2s per-channel gap on real videos (>=1 MB)
-    # when multiple channels or >16 chunks are uploaded so bulk chapter backups hit ZERO FloodWait!
-    per_ch_gap_sec = 3.2 if (file_size >= 1024 * 1024 and (num_ch > 1 or total_chunks > 16)) else 0.0
+    # Telegram allows ~20 msg/min per channel. With 2-3 channels round-robin, 2.2s/channel keeps high throughput
+    # with automatic FloodWait channel failover; single-channel large uploads use polite 2.8s pacing.
+    if file_size >= 1024 * 1024 and num_ch > 1:
+        per_ch_gap_sec = 2.2
+    elif file_size >= 1024 * 1024 and total_chunks > 16:
+        per_ch_gap_sec = 2.8
+    else:
+        per_ch_gap_sec = 0.0
     log(
         f"[Chunks] Preparing {total_chunks} chunks ({fmt_bytes(file_size)}) via Telegram Bot API "
         f"({eff_workers}x workers across {num_ch} channel{'s' if num_ch > 1 else ''}, reusing {reused_count} verified checkpoints)..."
@@ -2992,7 +2998,7 @@ async def sync_msm_d1(
                     "fullMsgId": full_msg_id,
                     "fullChannelId": full_channel_id or "",
                 },
-                timeout=aiohttp.ClientTimeout(total=20),
+                timeout=_make_timeout(20),
             ) as resp:
                 txt = await resp.text()
                 if resp.status < 300:
@@ -3411,6 +3417,115 @@ async def run_upload_job(
                         raise PipelineError(diag)
                     await asyncio.sleep(diag.retry_delay_sec)
 
+        async def _upload_full_tg_video_only(caption_stream_url: str) -> int:
+            last_mt_err = None
+            prefer_bot_mt = bool(bot_token) and (file_size <= 2000 * 1024 * 1024)
+            for mt_try in range(2):
+                use_shared = (
+                    shared_client is not None
+                    and mt_try == 0
+                    and prefer_bot_mt == bool(getattr(shared_client, "_sage_is_bot", False))
+                )
+                client = shared_client if use_shared else None
+                pool = shared_pool if use_shared else None
+                try:
+                    if not use_shared:
+                        if not (api_id and api_hash and (bot_token or string_session)):
+                            raise RuntimeError("API_ID, API_HASH and BOT_TOKEN (or TG_STRING_SESSION) required for Full TG Video.")
+                        client = await connect_mtproto_client(
+                            api_id, api_hash,
+                            string_session=string_session, bot_token=bot_token, prefer_bot=prefer_bot_mt,
+                        )
+                        pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
+                        await pool.start()
+                    try:
+                        full_entity = await resolve_tg_channel_entity(client, full_channel)
+                    except Exception as ent_err:
+                        if prefer_bot_mt and string_session:
+                            prefer_bot_mt = False
+                            raise RuntimeError(f"Bot channel access missing: {ent_err}")
+                        raise RuntimeError(f"Ensure Bot is Admin with Post Messages permission in FULL_VIDEO_CHANNEL_ID: {ent_err}")
+                    inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
+                    cap_lines = [
+                        f"🎬 **{title}**",
+                        f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
+                    ]
+                    if caption_stream_url:
+                        cap_lines.append(f"⚡ Stream: {caption_stream_url}")
+                    sent_full = await send_file_safe(
+                        client,
+                        full_entity,
+                        inp_full,
+                        thumb=thumb_path,
+                        caption="\n".join(cap_lines),
+                        attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
+                        supports_streaming=True,
+                    )
+                    log(f"[Full Video] Uploaded! Message ID: {sent_full.id}")
+                    return int(sent_full.id)
+                except Exception as mt_e:
+                    last_mt_err = mt_e
+                    err_s = str(mt_e)
+                    if prefer_bot_mt and string_session and any(k in err_s for k in ("ChatAdminRequired", "ChatWriteForbidden", "ChannelPrivate", "Bot channel access")):
+                        prefer_bot_mt = False
+                    if "AuthKeyDuplicatedError" in err_s or mt_try == 1:
+                        raise
+                    await asyncio.sleep(3)
+                finally:
+                    if not use_shared and pool is not None:
+                        await pool.close()
+                    if not use_shared and client is not None:
+                        await client.disconnect()
+            raise last_mt_err or RuntimeError("Full TG video upload failed")
+
+        async def _run_part_a_chunks():
+            nonlocal chunks_meta, stream_url, download_url
+            reusable = tracker.reusable_chunks_for_file(file_size, sha256, effective_chunk_size)
+            report.chunks_reused = len(reusable)
+            report.chunks_ok = len(reusable)
+            await tracker.transition(BackupState.UPLOADING_CHUNKS)
+            chunks_meta, reused_n = await upload_chunks_via_bot_api(
+                http, bot_token, chunk_channel, mp4_path, file_size, sage_id,
+                job_tracker=tracker, reusable_chunks=reusable,
+                chunk_size=effective_chunk_size, lease_mgr=lease_mgr,
+            )
+            report.chunks_ok = len(chunks_meta)
+            report.chunks_reused = reused_n
+            await tracker.transition(BackupState.CHUNKS_UPLOADED)
+            if sage_url and sage_key:
+                stream_url = f"{sage_url}/v/{sage_id}.mp4"
+                download_url = f"{stream_url}?dl=1"
+            await _register_sage_d1(None, require_verify=True)
+            await tracker.transition(BackupState.D1_REGISTERED)
+
+            if sage_url and sage_key:
+                await tracker.transition(BackupState.VERIFYING)
+                ver_res = await verify_remote_backup(
+                    http,
+                    sage_url=sage_url,
+                    backup_id=sage_id,
+                    mp4_path=mp4_path,
+                    expected_file_size=file_size,
+                    expected_chunks=len(chunks_meta),
+                )
+                await tracker.mark_verified(
+                    backup_id=sage_id,
+                    probe=ver_res["probe"],
+                    range_checks=ver_res["range_checks"],
+                )
+                report.verification_status = "verified"
+                log(f"[VERIFIED ✓] End-to-end probe & SHA-256 byte-range verification passed for {mask_id(sage_id)}!")
+
+        need_part_b = mode in ("dual", "full_only") and (not existing_stream or not existing_stream.get("full_msg_id"))
+        max_tg_bytes = (3900 if (file_size > 2000 * 1024 * 1024 and string_session) else 2000) * 1024 * 1024
+        can_parallel_dual = bool(
+            mode == "dual"
+            and not existing_stream
+            and need_part_b
+            and full_channel
+            and file_size <= max_tg_bytes
+        )
+
         if mode in ("dual", "chunks_only"):
             if existing_stream:
                 sage_id = existing_stream["id"]
@@ -3420,6 +3535,11 @@ async def run_upload_job(
                 report.chunks_ok = int(existing_stream.get("total_chunks") or expected_chunks)
                 report.chunks_reused = report.chunks_ok
                 report.d1_status = "reused"
+                report.backup_url = stream_url
+                msm_synced = await sync_msm_d1(
+                    http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                    title, stream_url, download_url, file_size, chosen_q,
+                )
             else:
                 if not chunk_channel or not bot_token:
                     raise PipelineError(ErrorDiagnostic(
@@ -3429,49 +3549,43 @@ async def run_upload_job(
                         message="CHUNK_CHANNEL_ID and BOT_TOKEN are required for dual/chunks_only mode.",
                         recommendation="Configure CHUNK_CHANNEL_ID and BOT_TOKEN secrets."
                     ))
-                reusable = tracker.reusable_chunks_for_file(file_size, sha256, effective_chunk_size)
-                report.chunks_reused = len(reusable)
-                report.chunks_ok = len(reusable)
-                await tracker.transition(BackupState.UPLOADING_CHUNKS)
-                chunks_meta, reused_n = await upload_chunks_via_bot_api(
-                    http, bot_token, chunk_channel, mp4_path, file_size, sage_id,
-                    job_tracker=tracker, reusable_chunks=reusable,
-                    chunk_size=effective_chunk_size, lease_mgr=lease_mgr,
-                )
-                report.chunks_ok = len(chunks_meta)
-                report.chunks_reused = reused_n
-                await tracker.transition(BackupState.CHUNKS_UPLOADED)
-                if sage_url and sage_key:
-                    stream_url = f"{sage_url}/v/{sage_id}.mp4"
-                    download_url = f"{stream_url}?dl=1"
-                await _register_sage_d1(None, require_verify=True)
-                await tracker.transition(BackupState.D1_REGISTERED)
-
-                if sage_url and sage_key:
-                    await tracker.transition(BackupState.VERIFYING)
-                    ver_res = await verify_remote_backup(
-                        http,
-                        sage_url=sage_url,
-                        backup_id=sage_id,
-                        mp4_path=mp4_path,
-                        expected_file_size=file_size,
-                        expected_chunks=len(chunks_meta),
+                if can_parallel_dual:
+                    planned_stream_url = f"{sage_url}/v/{sage_id}.mp4" if (sage_url and sage_key) else ""
+                    log("[Dual Turbo] Running Bot API Chunks (Part A) + Full TG MTProto (Part B) IN PARALLEL...")
+                    task_a = asyncio.create_task(_run_part_a_chunks())
+                    task_b = asyncio.create_task(_upload_full_tg_video_only(planned_stream_url))
+                    try:
+                        await task_a
+                    except Exception:
+                        if not task_b.done():
+                            task_b.cancel()
+                        await asyncio.gather(task_b, return_exceptions=True)
+                        raise
+                    try:
+                        full_msg_id = await task_b
+                        report.full_msg_id = full_msg_id
+                        report.full_tg_status = "uploaded"
+                        chunks_meta = []
+                        await _register_sage_d1(full_msg_id, require_verify=False)
+                    except Exception as part_b_err:
+                        full_video_warning = redact_secrets(part_b_err, 240)
+                        report.full_tg_status = "failed_nonfatal"
+                        log(f"[Warn] Full TG Video skipped ({full_video_warning}) — Verified chunk backup is intact.")
+                    need_part_b = False
+                    report.backup_url = stream_url
+                    msm_synced = await sync_msm_d1(
+                        http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                        title, stream_url, download_url, file_size, chosen_q,
+                        full_msg_id=full_msg_id, full_channel_id=full_channel if full_msg_id else "",
                     )
-                    await tracker.mark_verified(
-                        backup_id=sage_id,
-                        probe=ver_res["probe"],
-                        range_checks=ver_res["range_checks"],
+                else:
+                    await _run_part_a_chunks()
+                    report.backup_url = stream_url
+                    msm_synced = await sync_msm_d1(
+                        http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
+                        title, stream_url, download_url, file_size, chosen_q,
                     )
-                    report.verification_status = "verified"
-                    log(f"[VERIFIED ✓] End-to-end probe & SHA-256 byte-range verification passed for {mask_id(sage_id)}!")
 
-            report.backup_url = stream_url
-            msm_synced = await sync_msm_d1(
-                http, msm_callback, msm_relay_key, ext_batch_id, ext_video_id, extra_ids,
-                title, stream_url, download_url, file_size, chosen_q,
-            )
-
-        need_part_b = mode in ("dual", "full_only") and (not existing_stream or not existing_stream.get("full_msg_id"))
         if existing_stream and not stream_url and sage_url:
             sage_id = existing_stream["id"]
             stream_url = f"{sage_url}/v/{sage_id}.mp4"
@@ -3487,73 +3601,14 @@ async def run_upload_job(
             try:
                 if not full_channel:
                     raise RuntimeError("FULL_VIDEO_CHANNEL_ID missing for full_only/dual mode.")
-                max_tg_bytes = (3900 if (file_size > 2000 * 1024 * 1024 and string_session) else 2000) * 1024 * 1024
                 if file_size > max_tg_bytes:
                     full_video_warning = f"Skipped Full TG Video: {fmt_bytes(file_size)} > {max_tg_bytes // (1024 * 1024)} MB Telegram limit"
                     report.full_tg_status = "skipped_size_limit"
                     log(f"[Full Video] {full_video_warning}")
                 else:
-                    last_mt_err = None
-                    prefer_bot_mt = bool(bot_token) and (file_size <= 2000 * 1024 * 1024)
-                    for mt_try in range(2):
-                        use_shared = (shared_client is not None and mt_try == 0 and prefer_bot_mt == bool(getattr(shared_client, "_sage_is_bot", False)))
-                        client = shared_client if use_shared else None
-                        pool = shared_pool if use_shared else None
-                        try:
-                            if not use_shared:
-                                if not (api_id and api_hash and (bot_token or string_session)):
-                                    raise RuntimeError("API_ID, API_HASH and BOT_TOKEN (or TG_STRING_SESSION) required for Full TG Video.")
-                                client = await connect_mtproto_client(
-                                    api_id, api_hash,
-                                    string_session=string_session, bot_token=bot_token, prefer_bot=prefer_bot_mt,
-                                )
-                                pool = ParallelMTProtoPool(client, count=MTPROTO_CONNECTIONS)
-                                await pool.start()
-                            try:
-                                full_entity = await resolve_tg_channel_entity(client, full_channel)
-                            except Exception as ent_err:
-                                if prefer_bot_mt and string_session:
-                                    prefer_bot_mt = False
-                                    raise RuntimeError(f"Bot channel access missing: {ent_err}")
-                                raise RuntimeError(f"Ensure Bot is Admin with Post Messages permission in FULL_VIDEO_CHANNEL_ID: {ent_err}")
-                            inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
-                            cap_lines = [
-                                f"🎬 **{title}**",
-                                f"⏱ Duration: `{fmt_duration(duration)}` | 📦 Size: `{fmt_bytes(file_size)}` | 🖥 `{width}x{height}`",
-                            ]
-                            if stream_url:
-                                cap_lines.append(f"⚡ Stream: {stream_url}")
-                            sent_full = await send_file_safe(
-                                client,
-                                full_entity,
-                                inp_full,
-                                thumb=thumb_path,
-                                caption="\n".join(cap_lines),
-                                attributes=[DocumentAttributeVideo(duration=duration, w=width, h=height, supports_streaming=True)],
-                                supports_streaming=True,
-                            )
-                            full_msg_id = sent_full.id
-                            report.full_msg_id = full_msg_id
-                            report.full_tg_status = "uploaded"
-                            log(f"[Full Video] Uploaded! Message ID: {full_msg_id}")
-                            last_mt_err = None
-                            break
-                        except Exception as mt_e:
-                            last_mt_err = mt_e
-                            err_s = str(mt_e)
-                            if prefer_bot_mt and string_session and any(k in err_s for k in ("ChatAdminRequired", "ChatWriteForbidden", "ChannelPrivate", "Bot channel access")):
-                                prefer_bot_mt = False
-                            if "AuthKeyDuplicatedError" in err_s or mt_try == 1:
-                                raise
-                            await asyncio.sleep(3)
-                        finally:
-                            if not use_shared and pool is not None:
-                                await pool.close()
-                            if not use_shared and client is not None:
-                                await client.disconnect()
-
-                    if last_mt_err is not None:
-                        raise last_mt_err
+                    full_msg_id = await _upload_full_tg_video_only(stream_url)
+                    report.full_msg_id = full_msg_id
+                    report.full_tg_status = "uploaded"
 
                     if mode == "full_only":
                         await tracker.transition(BackupState.FULL_VIDEO_UPLOADED, full_msg_id=full_msg_id, full_channel_id=full_channel)
