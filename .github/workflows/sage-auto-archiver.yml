@@ -129,4 +129,5 @@ jobs:
           TARGET_QUALITY: ${{ github.event.inputs.quality || '480p' }}
           MAX_PER_RUN: ${{ github.event.inputs.max_per_run || '8' }}
           SOFT_TIME_BUDGET_SEC: "2700"
+          HLS_BIG_CHUNK_WORKERS: "6"
         run: /tmp/sage-venv/bin/python -u scripts/auto_archiver.py

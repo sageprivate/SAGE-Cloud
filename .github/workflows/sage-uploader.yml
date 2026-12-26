@@ -177,4 +177,5 @@ jobs:
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
           RESUME_JOB_ID: ${{ github.event.inputs.job_id }}
           FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
+          HLS_BIG_CHUNK_WORKERS: "6"
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py
