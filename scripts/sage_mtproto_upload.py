@@ -2875,10 +2875,69 @@ class ParallelMTProtoPool:
         for i in range(total_parts):
             queue.put_nowait(i)
 
+        is_bot = bool(getattr(self.client, "_sage_is_bot", False))
+        # Adaptive AIMD rate-control & shared FloodWait barrier:
+        # Eliminates 12-worker thundering-herd FloodWait storms and smoothly locks onto Telegram's max steady throughput!
+        pace = {
+            "flood_until": 0.0,
+            "last_flood_log": 0.0,
+            "next_slot": 0.0,
+            "gap_sec": 0.045 if is_bot else 0.01,
+            "clean_streak": 0,
+            "flood_hits": 0,
+        }
+        pace_lock = asyncio.Lock()
+
         prog = {"bytes": 0, "last_pct": -15}
         prog_lock = asyncio.Lock()
         dead_senders: set[int] = set()
         t0 = time.time()
+
+        async def _acquire_pace_slot():
+            while True:
+                async with pace_lock:
+                    now_m = time.monotonic()
+                    if now_m < pace["flood_until"]:
+                        wait_for = pace["flood_until"] - now_m
+                        reserved = False
+                    else:
+                        slot_at = max(now_m, pace["next_slot"])
+                        pace["next_slot"] = slot_at + pace["gap_sec"]
+                        wait_for = slot_at - now_m
+                        reserved = True
+                if reserved:
+                    if wait_for > 0.001:
+                        await asyncio.sleep(wait_for)
+                    if time.monotonic() < pace["flood_until"]:
+                        continue
+                    return
+                await asyncio.sleep(min(wait_for, 5.0))
+
+        async def _on_flood_wait(raw_sec: float):
+            wait_s = max(0.8, min(60.0, float(raw_sec) + 0.35))
+            async with pace_lock:
+                now_m = time.monotonic()
+                target_until = now_m + wait_s
+                is_new_wave = target_until > pace["flood_until"] + 0.15
+                if target_until > pace["flood_until"]:
+                    pace["flood_until"] = target_until
+                pace["next_slot"] = max(pace["next_slot"], pace["flood_until"])
+                pace["clean_streak"] = 0
+                if is_new_wave:
+                    pace["flood_hits"] += 1
+                    # Smoothly step up inter-part spacing so workers stop re-triggering FloodWait!
+                    pace["gap_sec"] = min(0.22, max(0.05, pace["gap_sec"] + 0.025))
+                    if (now_m - pace["last_flood_log"]) >= 1.5:
+                        pace["last_flood_log"] = now_m
+                        log(f"  [MTProto Pacing] FloodWait {raw_sec:.0f}s -> pausing {wait_s:.1f}s & tuning gap={int(pace['gap_sec'] * 1000)}ms")
+
+        async def _on_part_success():
+            async with pace_lock:
+                pace["clean_streak"] += 1
+                # After 35 clean parts with zero FloodWait, gently speed back up toward floor
+                if pace["clean_streak"] >= 35 and pace["gap_sec"] > (0.03 if is_bot else 0.005):
+                    pace["clean_streak"] = 0
+                    pace["gap_sec"] = max(0.03 if is_bot else 0.005, pace["gap_sec"] * 0.85)
 
         async def _send_part(sender: MTProtoSender | None, part_idx: int, data: bytes):
             req = (
@@ -2888,7 +2947,10 @@ class ParallelMTProtoPool:
             )
             use_sender = sender if (sender is not None and id(sender) not in dead_senders and sender.is_connected()) else None
 
-            for attempt in range(6):
+            err_attempts = 0
+            flood_attempts = 0
+            while True:
+                await _acquire_pace_slot()
                 try:
                     if use_sender is not None:
                         res = await asyncio.wait_for(use_sender.send(req), timeout=15)
@@ -2896,22 +2958,25 @@ class ParallelMTProtoPool:
                         await self._ensure_main_connected()
                         res = await asyncio.wait_for(self.client(req), timeout=20)
                     if res:
+                        await _on_part_success()
                         return
                     raise RuntimeError(f"Telegram rejected part {part_idx}")
                 except AuthKeyDuplicatedError:
                     raise RuntimeError("TG_STRING_SESSION revoked (AuthKeyDuplicatedError)! Regenerate session.")
                 except FloodWaitError as e:
-                    wait_s = int(e.seconds) + 2
-                    log(f"  [FloodWait] Upload part sleeping {wait_s}s...")
-                    await asyncio.sleep(wait_s)
+                    flood_attempts += 1
+                    if flood_attempts > 25:
+                        raise RuntimeError(f"Part {part_idx} exceeded FloodWait retry budget ({e.seconds}s)")
+                    await _on_flood_wait(float(getattr(e, "seconds", 1) or 1))
                 except Exception as e:
                     if use_sender is not None:
                         dead_senders.add(id(use_sender))
                         use_sender = None
                         continue  # Immediately retry on healthy primary socket (0s wasted!)
-                    if attempt == 5:
+                    err_attempts += 1
+                    if err_attempts >= 6:
                         raise RuntimeError(f"Part {part_idx} upload failed: {e}")
-                    await asyncio.sleep(min(5.0, 1.0 * (attempt + 1)))
+                    await asyncio.sleep(min(5.0, 1.0 * err_attempts))
 
         async def worker(sender: MTProtoSender | None):
             with open(file_path, "rb") as fh:
@@ -2934,11 +2999,13 @@ class ParallelMTProtoPool:
 
         active_senders = [s for s in self.senders if s.is_connected()]
         if active_senders:
-            # 3 concurrent pipelined requests per initialized DC socket (4x3 = 12 parts = 6 MB window)
-            worker_senders = [s for s in active_senders for _ in range(3)][: min(len(active_senders) * 3, total_parts)]
+            # Bot MTProto: max 6 steady workers (eliminates Bot API + MTProto FloodWait storms); User MTProto: up to 8
+            max_w = 6 if is_bot else 8
+            per_sock = 2 if len(active_senders) <= 4 else 1
+            worker_senders = [s for s in active_senders for _ in range(per_sock)][: min(max_w, total_parts)]
             await asyncio.gather(*(worker(s) for s in worker_senders))
         else:
-            await asyncio.gather(*(worker(None) for _ in range(min(6, total_parts))))
+            await asyncio.gather(*(worker(None) for _ in range(min(4 if is_bot else 6, total_parts))))
 
         if is_big:
             return InputFileBig(id=file_id, parts=total_parts, name=display_name)
@@ -2954,7 +3021,7 @@ async def send_file_safe(client: TelegramClient, entity, file_obj, **kwargs):
         except AuthKeyDuplicatedError:
             raise RuntimeError("TG_STRING_SESSION revoked (AuthKeyDuplicatedError)! Regenerate session.")
         except FloodWaitError as fw:
-            wait_s = int(fw.seconds) + 2
+            wait_s = int(fw.seconds) + 1
             log(f"  [FloodWait] Channel send_file sleeping {wait_s}s...")
             await asyncio.sleep(wait_s)
         except Exception:
