@@ -109,6 +109,24 @@ jobs:
             echo "ffmpeg & ffprobe already available."
           fi
 
+      - name: Wake Up Media Relay (Render Cold-Start Guard)
+        env:
+          PROXY_BASE: ${{ secrets.PROXY_BASE }}
+        run: |
+          if [ -n "$PROXY_BASE" ]; then
+            CLEAN_PROXY="${PROXY_BASE%/}"
+            echo "Waking media relay: ${CLEAN_PROXY}/health"
+            for i in 1 2 3 4 5 6; do
+              if curl -fsS --max-time 15 "${CLEAN_PROXY}/health" >/dev/null 2>&1; then
+                echo "Media relay awake on attempt ${i} ✓"
+                exit 0
+              fi
+              echo "Relay warming up (attempt ${i}/6)..."
+              sleep 10
+            done
+            echo "Warning: Media relay did not answer within 60s — proceeding with fallback routes."
+          fi
+
       - name: Run Sequential Chapter Backup (3-Channel Safe Pacing)
         env:
           API_ID: ${{ secrets.API_ID }}
