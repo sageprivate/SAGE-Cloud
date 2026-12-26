@@ -88,17 +88,27 @@ jobs:
           PROXY_BASE: ${{ secrets.PROXY_BASE }}
         run: |
           if [ -n "$PROXY_BASE" ]; then
-            CLEAN_PROXY="${PROXY_BASE%/}"
-            echo "Waking media relay: ${CLEAN_PROXY}/health"
-            for i in 1 2 3 4 5 6; do
-              if curl -fsS --max-time 15 "${CLEAN_PROXY}/health" >/dev/null 2>&1; then
-                echo "Media relay awake on attempt ${i} ✓"
+            IFS=',' read -ra PROXY_LIST <<< "$PROXY_BASE"
+            for RAW_P in "${PROXY_LIST[@]}"; do
+              CLEAN_PROXY="$(echo "$RAW_P" | xargs)"
+              CLEAN_PROXY="${CLEAN_PROXY%/}"
+              [ -z "$CLEAN_PROXY" ] && continue
+              echo "Checking media relay: ${CLEAN_PROXY}/health"
+              OK=0
+              for i in 1 2 3; do
+                if curl -fsS --max-time 12 "${CLEAN_PROXY}/health" >/dev/null 2>&1; then
+                  echo "Media relay active ✓ (${CLEAN_PROXY})"
+                  OK=1
+                  break
+                fi
+                sleep 4
+              done
+              if [ "$OK" = "1" ]; then
                 exit 0
               fi
-              echo "Relay warming up (attempt ${i}/6)..."
-              sleep 10
+              echo "Relay unavailable/paused (${CLEAN_PROXY}) — trying next relay in pool..."
             done
-            echo "Warning: Media relay did not answer within 60s — proceeding with fallback routes."
+            echo "Warning: No media relay answered /health — proceeding with fallback routes."
           fi
 
       - name: Run Auto-Archiver + Live DVR Lock
