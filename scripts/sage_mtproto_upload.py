@@ -156,6 +156,18 @@ CF_SIG_ORDER = ("Policy", "Signature", "Key-Pair-Id", "Expires")
 CF_COOKIE_NAMES = ("CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id")
 
 
+def parse_proxy_bases(raw: str) -> list[str]:
+    """Parse 1 or more comma/semicolon/newline-separated proxy base URLs cleanly."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[,;\s]+", str(raw or "").strip()):
+        u = part.strip().rstrip("/")
+        if u and re.match(r"^https?://", u, re.I) and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
 def unwrap_proxy_url(raw_url: str) -> str:
     try:
         p = urlparse(raw_url)
@@ -432,7 +444,9 @@ class AdaptiveFetcher:
         self.sig = dict(sig or {})
         self.sig_host = (sig_host or "").strip().lower()
         self.start_unix = start_unix
-        self.proxy_base = (proxy_base or "").strip().rstrip("/")
+        self.proxy_bases: list[str] = parse_proxy_bases(proxy_base)
+        self.proxy_base = self.proxy_bases[0] if self.proxy_bases else ""
+        self.dead_proxies: set[str] = set()
         self.relay_host = (relay_host or "").strip().lower()
         self.relay_key = (relay_key or "").strip()
         self.msm_origin = (msm_origin or "").strip().rstrip("/")
@@ -496,6 +510,9 @@ class AdaptiveFetcher:
                 pass
         self._curl_sessions.clear()
 
+    def _active_proxies(self) -> list[tuple[int, str]]:
+        return [(idx, p) for idx, p in enumerate(self.proxy_bases) if p not in self.dead_proxies]
+
     def _routes_for_target(self, target_host: str, is_cf_target: bool) -> list[dict]:
         all_r: list[dict] = []
         if self._can_use_curl():
@@ -514,13 +531,17 @@ class AdaptiveFetcher:
             if msm_host and msm_host != target_host:
                 all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
 
-        if self.proxy_base and target_host not in self.blocked_proxy_hosts:
-            proxy_entry = {"name": "authorized-proxy", "kind": "aio", "referer": "", "origin": "", "proxy": self.proxy_base}
+        active_px = self._active_proxies()
+        if active_px and target_host not in self.blocked_proxy_hosts:
             has_edge_bridge = any(x["kind"] == "msm_dl_proxy" for x in all_r)
+            px_entries = [
+                {"name": ("authorized-proxy" if pi == 0 else f"authorized-proxy-{pi + 1}"), "kind": "aio", "referer": "", "origin": "", "proxy": pb}
+                for pi, pb in active_px
+            ]
             if not is_cf_target and not has_edge_bridge:
-                all_r.insert(0, proxy_entry)
+                all_r = px_entries + all_r
             else:
-                all_r.append(proxy_entry)
+                all_r.extend(px_entries)
 
         if self.preferred_route:
             pref = [r for r in all_r if r["name"] == self.preferred_route]
@@ -551,8 +572,9 @@ class AdaptiveFetcher:
         if not final_u and hasattr(res, "headers") and hasattr(res.headers, "get"):
             final_u = str(res.headers.get("X-MSM-Final-Url") or res.headers.get("X-Final-Url") or "").strip()
         raw_eff = final_u or fallback_url
-        if self.proxy_base and raw_eff.startswith(self.proxy_base + "/"):
-            stripped_eff = raw_eff[len(self.proxy_base) + 1:].lstrip("/")
+        matched_pb = next((pb for pb in self.proxy_bases if raw_eff.startswith(pb + "/")), "")
+        if matched_pb:
+            stripped_eff = raw_eff[len(matched_pb) + 1:].lstrip("/")
             if re.match(r"^https?://", stripped_eff, re.I):
                 raw_eff = stripped_eff
             elif re.match(r"^[a-z0-9.-]+\.[a-z]{2,}/", stripped_eff, re.I):
@@ -739,7 +761,8 @@ class AdaptiveFetcher:
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
                 # Geo-Resilient Fallback: if /g/relay-fetch fails on US CF PoP, hit StudyParcham /api/fetch directly via Mumbai PROXY_BASE!
-                if as_text and is_msm_relay_path and self.proxy_base:
+                active_px_m = self._active_proxies()
+                if as_text and is_msm_relay_path and active_px_m:
                     try:
                         q_map = parse_qs(parsed_t.query, keep_blank_values=False)
                         b_id = (q_map.get("batchId") or [""])[0].strip()
@@ -752,31 +775,33 @@ class AdaptiveFetcher:
                                 sv = (q_map.get(sk) or [""])[0].strip()
                                 if hex24.match(sv) and sv not in sub_cands:
                                     sub_cands.append(sv)
-                            for sv in sub_cands:
-                                sp_params = [("batchId", b_id), ("subjectId", sv), ("videoId", v_id)]
-                                if t_id:
-                                    sp_params.append(("topicId", t_id))
-                                sp_direct = f"https://pw.studyparcham.in/api/fetch?{urlencode(sp_params)}"
-                                route_list.append({
-                                    "name": f"mumbai-sp-fetch-{sv[:6]}",
-                                    "kind": "aio",
-                                    "url_override": sp_direct,
-                                    "proxy": self.proxy_base,
-                                    "force_proxy": True,
-                                    "require_m3u8": True,
-                                    "timeout_override": 22,
-                                })
+                            for pi, pb in active_px_m:
+                                for sv in sub_cands:
+                                    sp_params = [("batchId", b_id), ("subjectId", sv), ("videoId", v_id)]
+                                    if t_id:
+                                        sp_params.append(("topicId", t_id))
+                                    sp_direct = f"https://pw.studyparcham.in/api/fetch?{urlencode(sp_params)}"
+                                    route_list.append({
+                                        "name": f"mumbai-sp-fetch-{sv[:6]}" + (f"-p{pi + 1}" if pi > 0 else ""),
+                                        "kind": "aio",
+                                        "url_override": sp_direct,
+                                        "proxy": pb,
+                                        "force_proxy": True,
+                                        "require_m3u8": True,
+                                        "timeout_override": 22,
+                                    })
                     except Exception:
                         pass
             elif is_seg_chunk:
                 decoded_host = extract_target_host(decoded_seg_url)
                 seg_routes: list[dict] = []
-                # 1. Direct 1-hop Authorized Relay (PROXY_BASE + X-MSM-Relay-Key) for geo-locked ?seg= chunks
-                if self.proxy_base:
+                # 1. Direct 1-hop Authorized Mumbai Relay Pool (supports comma-separated PROXY_BASE auto-failover!)
+                for pi, pb in self._active_proxies():
+                    sfx = "" if pi == 0 else f"-{pi + 1}"
                     if target_host not in self.blocked_proxy_hosts:
-                        seg_routes.append({"name": "seg-proxy-orig", "kind": "aio", "url_override": signed, "proxy": self.proxy_base})
+                        seg_routes.append({"name": f"seg-proxy-orig{sfx}", "kind": "aio", "url_override": signed, "proxy": pb})
                     if decoded_seg_url != signed and decoded_host not in self.blocked_proxy_hosts:
-                        seg_routes.append({"name": "seg-proxy", "kind": "aio", "url_override": decoded_seg_url, "proxy": self.proxy_base})
+                        seg_routes.append({"name": f"seg-proxy{sfx}", "kind": "aio", "url_override": decoded_seg_url, "proxy": pb})
                 # 2. Real Chrome-TLS (curl_cffi) WAF-bypass routes (same-origin StudyParcham + decoded CDN)
                 if HAS_CURL_CFFI:
                     if signed != decoded_seg_url:
@@ -833,9 +858,9 @@ class AdaptiveFetcher:
             route_diags: list[str] = []
             primary_diag: ErrorDiagnostic | None = None
 
-            proxy_auth_failed = False
             for r in route_list:
-                if proxy_auth_failed and bool(r.get("proxy")):
+                cur_proxy = str(r.get("proxy") or "").strip().rstrip("/")
+                if cur_proxy and cur_proxy in self.dead_proxies:
                     continue
                 req_id = new_request_id("fch")
                 eff_url = r.get("url_override") or signed
@@ -880,11 +905,19 @@ class AdaptiveFetcher:
                         (status == 402 and ("deployment_disabled" in low_body or "payment required" in low_body))
                         or (status == 403 and any(k in low_body for k in ("host not allowed", "host not permitted", "unauthorized relay")))
                     ):
-                        if eff_host and status == 403:
-                            self.blocked_proxy_hosts.add(eff_host)
                         if status == 402 or "unauthorized relay" in low_body:
-                            proxy_auth_failed = True
+                            if cur_proxy and cur_proxy not in self.dead_proxies:
+                                self.dead_proxies.add(cur_proxy)
+                                rem_px = self._active_proxies()
+                                if self.preferred_route == r["name"]:
+                                    self.preferred_route = ""
+                                log(
+                                    f"  [Proxy Failover] Disabled proxy {safe_host(cur_proxy)} (HTTP {status}) — "
+                                    f"{f'rotating to {safe_host(rem_px[0][1])}' if rem_px else 'falling back to non-proxy routes'}."
+                                )
                             continue
+                        if eff_host and status == 403 and len(self._active_proxies()) <= 1:
+                            self.blocked_proxy_hosts.add(eff_host)
 
                     diag = classify_http_error(
                         stage=stage,
@@ -1176,7 +1209,8 @@ async def download_hls_to_mp4(
     is_relay_fetch = any(k in parsed_src.path.lower() for k in ("/g/relay-fetch", "/api/fetch", "/proxy/"))
     relay_host = parsed_src.netloc.lower() if (is_relay_fetch and relay_key) else ""
     eff_proxy = proxy_base or (f"{parsed_src.scheme}://{parsed_src.netloc}/proxy" if (relay_host and "/g/relay-fetch" not in parsed_src.path.lower()) else "")
-    log(f"[Fetch Engine] Chrome-TLS: {'READY ✓' if HAS_CURL_CFFI else 'aio-pw'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'} | Authorized Proxy: {'READY' if eff_proxy else 'off'}")
+    _px_cnt = len(parse_proxy_bases(eff_proxy))
+    log(f"[Fetch Engine] Chrome-TLS: {'READY ✓' if HAS_CURL_CFFI else 'aio-pw'} | Edge Bridge: {'READY ✓' if (eff_msm and relay_key) else 'off'} | Authorized Proxy: {f'READY ({_px_cnt} in pool)' if _px_cnt else 'off'}")
 
     fetcher = AdaptiveFetcher(
         session, sig, start_unix,
