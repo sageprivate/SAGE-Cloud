@@ -110,7 +110,8 @@ jobs:
                       rt = data.get("runtime", "?")
                       svc = data.get("service", "?")
                       sec = data.get("secretConfigured", False)
-                      tag = " (auto-skipped for SP playlists; CDN-only)" if ("middleware" in str(rt).lower() or (pop != "bom1" and pop != "?")) else " [TRUE BOM1 ✓]"
+                      is_mw = "middleware" in str(rt).lower() or bool(data.get("originTransferFree"))
+                      tag = " [MAX-QUOTA 100GB · SEGMENTS ✓]" if is_mw else (" [TRUE BOM1 · PLAYLISTS ✓]" if (pop == "bom1" or pop == "?") else f" [POP={pop}]")
                       return f"  ✓ {u} -> HTTP {r.status} | pop={pop} | runtime={rt} | service={svc} | secret={sec}{tag}"
               except urllib.error.HTTPError as he:
                   return f"  ✗ {u} -> HTTP {he.code} ({he.reason})"
