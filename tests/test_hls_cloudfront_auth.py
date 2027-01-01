@@ -676,6 +676,14 @@ class TestHlsCloudFrontAuth(unittest.TestCase):
         out2 = asyncio.run(fetcher2.fetch(master_url, as_text=True, retries=1, timeout_sec=30, stage="hls_playlist"))
         self.assertTrue(out2.startswith("#EXTM3U"))
         self.assertTrue(len(wave2_hits) >= 1)
+
+        # Sub-case C: Heavy video segments MUST prefer 100GB v3.0-max-quota relays FIRST (preserving 10GB bom1 relay quota)!
+        seg_order = fetcher1._active_proxies(rotate=False, prefer_high_quota=True)
+        self.assertEqual(seg_order[0][1], "https://sage-root-edge-relay.vercel.app")
+        # Meanwhile playlists MUST prefer true bom1 relays FIRST!
+        pl_order = fetcher1._active_proxies(rotate=False, bom1_only=True)
+        self.assertEqual(pl_order[0][1], "https://sagex2relay.vercel.app")  # sagex1 was demoted after timeout!
+        self.assertNotIn("https://sage-root-edge-relay.vercel.app", [u for _, u in pl_order])
         smu._PROBED_PROXY_META.clear()
 
 if __name__ == "__main__":
