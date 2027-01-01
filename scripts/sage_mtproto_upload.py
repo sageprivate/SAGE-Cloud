@@ -441,6 +441,10 @@ def resolve_rel_url(
     return resolved
 
 
+# Process-wide cache of probed Vercel relay health/PoP metadata (runs ONCE per workflow run in ~300ms!)
+_PROBED_PROXY_META: dict[str, dict] = {}
+
+
 class AdaptiveFetcher:
     """Legitimate, authenticated HTTP fetcher for S.A.G.E Cloud backups."""
 
@@ -462,7 +466,10 @@ class AdaptiveFetcher:
         self.proxy_bases: list[str] = parse_proxy_bases(proxy_base)
         self.proxy_base = self.proxy_bases[0] if self.proxy_bases else ""
         self.dead_proxies: set[str] = set()
+        self.non_bom1_proxies: set[str] = set()
+        self._proxy_slow_until: dict[str, float] = {}
         self._proxy_rr_cursor: int = 0
+        self._apply_cached_proxy_probes()
         self.relay_host = (relay_host or "").strip().lower()
         self.relay_key = (relay_key or "").strip()
         self.msm_origin = (msm_origin or "").strip().rstrip("/")
@@ -526,13 +533,106 @@ class AdaptiveFetcher:
                 pass
         self._curl_sessions.clear()
 
-    def _active_proxies(self, rotate: bool = False) -> list[tuple[int, str]]:
-        live = [(idx, p) for idx, p in enumerate(self.proxy_bases) if p not in self.dead_proxies]
-        if rotate and len(live) > 1:
-            start = self._proxy_rr_cursor % len(live)
+    def _apply_cached_proxy_probes(self):
+        for p in self.proxy_bases:
+            meta = _PROBED_PROXY_META.get(p)
+            if not meta:
+                continue
+            if meta.get("dead"):
+                self.dead_proxies.add(p)
+            elif not meta.get("is_bom1", True):
+                self.non_bom1_proxies.add(p)
+
+    async def probe_proxy_pool(self):
+        """Probe /health across all configured relays ONCE per run (~300ms) to separate true bom1 edge relays from US edge-middleware or paused (402) relays."""
+        if not self.proxy_bases:
+            return
+        to_probe = [p for p in self.proxy_bases if p not in _PROBED_PROXY_META]
+        if not to_probe:
+            self._apply_cached_proxy_probes()
+            return
+
+        async def _probe_one(pb: str):
+            try:
+                async with self.session.get(
+                    f"{pb}/health",
+                    headers={"User-Agent": SAGE_USER_AGENT, "Accept": "application/json"},
+                    allow_redirects=True,
+                    timeout=_make_timeout(6, sock_connect=4, sock_read=5),
+                ) as res:
+                    st = int(res.status)
+                    if st == 402 or st == 404 or st >= 500:
+                        return pb, {"dead": True, "status": st, "is_bom1": False, "pop": "", "runtime": ""}
+                    vid = str(res.headers.get("x-vercel-id") or "").strip()
+                    m = re.search(r"([a-z]{3}\d)::", vid, re.I)
+                    exec_pop = m.group(1).lower() if m else str(res.headers.get("x-relay-pop") or "").strip().lower()
+                    txt = (await res.text())[:1024]
+                    info = {}
+                    if txt.lstrip().startswith("{"):
+                        try:
+                            info = json.loads(txt)
+                        except Exception:
+                            info = {}
+                    rt = str(info.get("runtime") or "").strip().lower()
+                    # Vercel Edge Middleware executes in caller PoP (US for GitHub Actions), NOT Mumbai bom1!
+                    is_edge_mw = ("middleware" in rt)
+                    pop_not_bom1 = bool(exec_pop and exec_pop != "bom1")
+                    is_bom1 = (not is_edge_mw) and (not pop_not_bom1)
+                    return pb, {
+                        "dead": False,
+                        "status": st,
+                        "is_bom1": is_bom1,
+                        "pop": exec_pop or ("us-mw" if is_edge_mw else "bom1"),
+                        "runtime": rt or "edge",
+                    }
+            except Exception:
+                return pb, {"dead": False, "status": 0, "is_bom1": True, "pop": "?", "runtime": "?"}
+
+        results = await asyncio.gather(*(_probe_one(p) for p in to_probe), return_exceptions=True)
+        for item in results:
+            if isinstance(item, tuple) and len(item) == 2:
+                pb, meta = item
+                _PROBED_PROXY_META[pb] = meta
+        self._apply_cached_proxy_probes()
+        bom_cnt = sum(1 for p in self.proxy_bases if p not in self.dead_proxies and p not in self.non_bom1_proxies)
+        non_bom = [safe_host(p) for p in self.proxy_bases if p in self.non_bom1_proxies and p not in self.dead_proxies]
+        dead_cnt = sum(1 for p in self.proxy_bases if p in self.dead_proxies)
+        extra_note = f" | non-bom1 (CDN-only): {', '.join(non_bom)}" if non_bom else ""
+        dead_note = f" | dead/402: {dead_cnt}" if dead_cnt else ""
+        log(f"[Relay Pool Audit] True bom1 relays: {bom_cnt}/{len(self.proxy_bases)}{extra_note}{dead_note}")
+
+    def _mark_proxy_slow(self, proxy_url: str, cooldown_sec: float = 120.0):
+        clean = str(proxy_url or "").strip().rstrip("/")
+        if clean:
+            self._proxy_slow_until[clean] = time.time() + cooldown_sec
+
+    def _mark_proxy_ok(self, proxy_url: str):
+        clean = str(proxy_url or "").strip().rstrip("/")
+        if clean:
+            self._proxy_slow_until.pop(clean, None)
+
+    def _active_proxies(self, rotate: bool = False, bom1_only: bool = False) -> list[tuple[int, str]]:
+        now = time.time()
+        bom_fast: list[tuple[int, str]] = []
+        bom_slow: list[tuple[int, str]] = []
+        other_fast: list[tuple[int, str]] = []
+        other_slow: list[tuple[int, str]] = []
+        for idx, p in enumerate(self.proxy_bases):
+            if p in self.dead_proxies:
+                continue
+            is_slow = self._proxy_slow_until.get(p, 0.0) > now
+            if p in self.non_bom1_proxies:
+                (other_slow if is_slow else other_fast).append((idx, p))
+            else:
+                (bom_slow if is_slow else bom_fast).append((idx, p))
+        if rotate and len(bom_fast) > 1:
+            start = self._proxy_rr_cursor % len(bom_fast)
             self._proxy_rr_cursor += 1
-            return live[start:] + live[:start]
-        return live
+            bom_fast = bom_fast[start:] + bom_fast[:start]
+        if bom1_only:
+            primary_bom = bom_fast + bom_slow
+            return primary_bom if primary_bom else (other_fast + other_slow)
+        return bom_fast + other_fast + bom_slow + other_slow
 
     def _routes_for_target(self, target_host: str, is_cf_target: bool, is_vc_target: bool = False) -> list[dict]:
         all_r: list[dict] = []
@@ -730,22 +830,32 @@ class AdaptiveFetcher:
                             retry_delay_sec=1.5, request_id=new_request_id("seg"), message=len_err,
                             recommendation="Re-fetch truncated segment."
                         ))
-                    return status, (raw.decode("utf-8", errors="replace") if as_text else raw), c_hdrs
+                    decoded_c = raw.decode("utf-8", errors="replace") if as_text else raw
+                    if as_text and r.get("require_m3u8") and not str(decoded_c).lstrip().startswith("#EXTM3U"):
+                        return 502, str(decoded_c)[:360], c_hdrs
+                    return status, decoded_c, c_hdrs
                 err_txt = (c_resp.text[:240] if getattr(c_resp, "text", None) else "")
                 return status, err_txt, c_hdrs
 
         use_proxy = bool(r["proxy"]) and (bool(r.get("force_proxy")) or not is_relay_target)
-        req_url = (
-            f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
-            if use_proxy
-            else signed
-        )
+        if use_proxy and r.get("use_sp_mirror"):
+            _pm = urlparse(signed)
+            _p_path = _pm.path.lstrip("/")
+            req_url = f"{r['proxy']}/{_p_path}" + (f"?{_pm.query}" if _pm.query else "")
+        elif use_proxy:
+            req_url = f"{r['proxy']}/{re.sub(r'^https?://', '', signed, flags=re.I)}"
+        else:
+            req_url = signed
         req_host = urlparse(req_url).netloc.lower()
         headers = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*"}
         if cookie_hdr:
             headers["Cookie"] = cookie_hdr
         if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
+            if is_msm_relay_path and not use_proxy:
+                pool_hdr = ",".join(pb for _, pb in self._active_proxies(rotate=False, bom1_only=True)[:6])
+                if pool_hdr:
+                    headers["X-MSM-Proxy-Pool"] = pool_hdr
             if use_proxy and r.get("custom_origin"):
                 headers["X-MSM-Origin"] = r["custom_origin"]
             if use_proxy and r.get("sec_fetch"):
@@ -790,6 +900,13 @@ class AdaptiveFetcher:
                 err_txt = (await res.text())[:360]
             except Exception:
                 err_txt = ""
+            if use_proxy:
+                pop_h = (res.headers.get("X-Relay-Pop") or res.headers.get("X-Relay-Region") or "").strip()
+                diag_h = (res.headers.get("X-Relay-Diag") or "").strip()
+                if pop_h or diag_h:
+                    meta_s = ",".join(x for x in (f"pop={pop_h}" if pop_h else "", diag_h[:60] if diag_h else "") if x)
+                    if meta_s and meta_s not in err_txt:
+                        err_txt = f"{meta_s} {err_txt}".strip()[:360]
             return status, err_txt, res.headers
 
     async def fetch(
@@ -819,15 +936,21 @@ class AdaptiveFetcher:
             elif self.throttle_level == 1:
                 await asyncio.sleep(0.08)
 
+            parallel_mumbai_waves: list[list[dict]] = []
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
-                # Geo-Resilient Fallback: if /g/relay-fetch fails on US CF PoP, hit StudyParcham /api/fetch directly via Mumbai PROXY_BASE!
-                active_px_m = self._active_proxies(rotate=True)
-                if as_text and is_msm_relay_path and active_px_m:
+                # Frozen-Relay Geo-Resilient Fallback:
+                # Uses ONLY verified bom1 relays (skipping US edge-middleware!) and races BOTH header strategies in parallel:
+                #   (1) X-MSM-Origin: https://pw.studyparcham.in -> forces frozen api/proxy.js to skip sp-clean & send Origin+Referer immediately (24s)
+                #   (2) Clean sp-mirror without X-MSM-Origin (34s) -> gives frozen api/proxy.js full time for sp-clean (14s) + sp-same-origin (14s) (NO 14s premature SocketTimeoutError!)
+                #   (3) /api/video4 HLS via a 3rd bom1 relay (20s)
+                active_bom_px = self._active_proxies(rotate=True, bom1_only=True)
+                if as_text and is_msm_relay_path:
                     try:
                         q_map = parse_qs(parsed_t.query, keep_blank_values=False)
                         b_id = (q_map.get("batchId") or [""])[0].strip()
                         v_id = (q_map.get("videoId") or [""])[0].strip()
+                        inner_v = (q_map.get("innerVideoId") or [""])[0].strip()
                         t_id = (q_map.get("topicId") or [""])[0].strip()
                         hex24 = re.compile(r"^[a-f0-9]{24}$", re.I)
                         if hex24.match(b_id) and hex24.match(v_id):
@@ -836,25 +959,93 @@ class AdaptiveFetcher:
                                 sv = (q_map.get(sk) or [""])[0].strip()
                                 if hex24.match(sv) and sv not in sub_cands:
                                     sub_cands.append(sv)
-                            added_sp_fb = 0
-                            for pi, pb in active_px_m[:2]:
-                                for sv in sub_cands[:1]:
-                                    if added_sp_fb >= 2:
-                                        break
-                                    sp_params = [("batchId", b_id), ("subjectId", sv), ("videoId", v_id)]
-                                    if t_id:
-                                        sp_params.append(("topicId", t_id))
-                                    sp_direct = f"https://pw.studyparcham.in/api/fetch?{urlencode(sp_params)}"
-                                    route_list.append({
-                                        "name": f"mumbai-sp-fetch-{sv[:6]}" + (f"-p{pi + 1}" if pi > 0 else ""),
+                            if active_bom_px and sub_cands:
+                                primary_sv = sub_cands[0]
+                                sp_params = [("batchId", b_id), ("subjectId", primary_sv), ("videoId", v_id)]
+                                if t_id:
+                                    sp_params.append(("topicId", t_id))
+                                sp_direct = f"https://pw.studyparcham.in/api/fetch?{urlencode(sp_params)}"
+                                v4_url = f"https://pw.studyparcham.in/api/video4?{urlencode([('batchId', b_id), ('subjectId', primary_sv), ('childId', v_id)])}"
+
+                                wave1: list[dict] = []
+                                # Slot 1: bom1 Relay #1 with X-MSM-Origin fast-track (skips sp-clean hang on frozen Vercel v2.4/v2.5!)
+                                pi0, pb0 = active_bom_px[0]
+                                wave1.append({
+                                    "name": f"bom-ref-{primary_sv[:6]}-p{pi0 + 1}",
+                                    "kind": "aio",
+                                    "url_override": sp_direct,
+                                    "proxy": pb0,
+                                    "use_sp_mirror": True,
+                                    "custom_origin": "https://pw.studyparcham.in",
+                                    "force_proxy": True,
+                                    "require_m3u8": True,
+                                    "timeout_override": 24,
+                                })
+                                # Slot 2: bom1 Relay #2 without X-MSM-Origin with 34s budget (completes sp-clean + sp-same-origin without premature 14s SocketTimeoutError!)
+                                pi1, pb1 = active_bom_px[min(1, len(active_bom_px) - 1)]
+                                wave1.append({
+                                    "name": f"bom-same-{primary_sv[:6]}-p{pi1 + 1}",
+                                    "kind": "aio",
+                                    "url_override": sp_direct,
+                                    "proxy": pb1,
+                                    "use_sp_mirror": True,
+                                    "force_proxy": True,
+                                    "require_m3u8": True,
+                                    "timeout_override": 34,
+                                })
+                                # Slot 3: bom1 Relay #3 racing /api/video4 HLS!
+                                pi2, pb2 = active_bom_px[min(2, len(active_bom_px) - 1)]
+                                wave1.append({
+                                    "name": f"bom-v4-{primary_sv[:6]}-p{pi2 + 1}",
+                                    "kind": "aio",
+                                    "url_override": v4_url,
+                                    "proxy": pb2,
+                                    "use_sp_mirror": True,
+                                    "custom_origin": "https://pw.studyparcham.in",
+                                    "force_proxy": True,
+                                    "require_m3u8": True,
+                                    "timeout_override": 20,
+                                })
+                                parallel_mumbai_waves.append(wave1)
+
+                                # Wave 2: remaining bom1 relays (#4..#6) + altSubjectId / innerVideoId / without-topicId!
+                                rem_bom = active_bom_px[3:6] or active_bom_px[:2]
+                                wave2: list[dict] = []
+                                for wi, (pi, pb) in enumerate(rem_bom[:3]):
+                                    use_sv = sub_cands[1] if (len(sub_cands) > 1 and wi == 0) else primary_sv
+                                    use_vid = inner_v if (hex24.match(inner_v) and inner_v != v_id and wi == 1) else v_id
+                                    alt_params = [("batchId", b_id), ("subjectId", use_sv), ("videoId", use_vid)]
+                                    sp_alt = f"https://pw.studyparcham.in/api/fetch?{urlencode(alt_params)}"
+                                    wave2.append({
+                                        "name": f"bom-alt-{use_sv[:6]}-p{pi + 1}",
                                         "kind": "aio",
-                                        "url_override": sp_direct,
+                                        "url_override": sp_alt,
                                         "proxy": pb,
+                                        "use_sp_mirror": True,
+                                        "custom_origin": "https://pw.studyparcham.in" if wi % 2 == 0 else "",
                                         "force_proxy": True,
                                         "require_m3u8": True,
-                                        "timeout_override": 14,
+                                        "timeout_override": 24 if wi % 2 == 0 else 32,
                                     })
-                                    added_sp_fb += 1
+                                if wave2:
+                                    parallel_mumbai_waves.append(wave2)
+
+                            # Final direct Chrome-TLS fallback for /api/video4
+                            if HAS_CURL_CFFI and sub_cands:
+                                primary_sv = sub_cands[0]
+                                v4_dir = f"https://pw.studyparcham.in/api/video4?{urlencode([('batchId', b_id), ('subjectId', primary_sv), ('childId', v_id)])}"
+                                route_list.append({
+                                    "name": f"curl-v4-{primary_sv[:6]}",
+                                    "kind": "curl",
+                                    "url_override": v4_dir,
+                                    "proxy": "",
+                                    "referer": "https://pw.studyparcham.in/video",
+                                    "origin": "",
+                                    "sec_fetch": True,
+                                    "sec_fetch_site": "same-origin",
+                                    "require_m3u8": True,
+                                    "timeout_override": 14,
+                                })
                     except Exception:
                         pass
             elif is_seg_chunk:
@@ -923,6 +1114,70 @@ class AdaptiveFetcher:
             route_diags: list[str] = []
             primary_diag: ErrorDiagnostic | None = None
 
+            async def _run_parallel_wave(wave: list[dict]):
+                nonlocal any_retryable, best_wait, last_diag
+                active_wave = [rw for rw in wave if not (str(rw.get("proxy") or "").strip().rstrip("/") in self.dead_proxies)]
+                if not active_wave:
+                    return None
+
+                async def _one(rw: dict):
+                    c_px = str(rw.get("proxy") or "").strip().rstrip("/")
+                    u_eff = rw.get("url_override") or signed
+                    try:
+                        st, bd, hd = await self._exec_one(rw, u_eff, as_text, timeout_sec, True, False)
+                        return rw, c_px, u_eff, st, bd, hd, None
+                    except Exception as ex:
+                        return rw, c_px, u_eff, 0, "", {}, ex
+
+                tasks = [asyncio.create_task(_one(rw)) for rw in active_wave]
+                pending = set(tasks)
+                try:
+                    while pending:
+                        done_set, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                        win_item = None
+                        for t in done_set:
+                            rw, c_px, u_eff, st, bd, hd, ex = t.result()
+                            if ex is None and st in (200, 206):
+                                if c_px:
+                                    self._mark_proxy_ok(c_px)
+                                if win_item is None:
+                                    win_item = (rw, c_px, bd)
+                                continue
+                            if ex is not None:
+                                if c_px and (isinstance(ex, (asyncio.TimeoutError, TimeoutError)) or "timeout" in type(ex).__name__.lower()):
+                                    self._mark_proxy_slow(c_px)
+                                route_diags.append(f"{rw['name']}:ERR[{type(ex).__name__}]")
+                                any_retryable = True
+                                best_wait = max(best_wait, 1.5)
+                                continue
+                            raw_s = str(bd or "")
+                            low_s = raw_s.lower()
+                            if c_px and (st == 402 or (st == 403 and "unauthorized relay" in low_s)):
+                                if c_px not in self.dead_proxies:
+                                    self.dead_proxies.add(c_px)
+                                    log(f"  [Proxy Failover] Disabled proxy {safe_host(c_px)} (HTTP {st})")
+                            elif c_px and st in (504, 524):
+                                self._mark_proxy_slow(c_px)
+                            short_s = redact_secrets(raw_s.replace("\n", " ").strip(), 90)
+                            route_diags.append(f"{rw['name']}:{st}[{short_s}]" if short_s else f"{rw['name']}:{st}")
+                            if st in (429, 500, 502, 503, 504):
+                                any_retryable = True
+                                best_wait = max(best_wait, 1.5)
+                        if win_item is not None:
+                            w_rw, w_px, w_bd = win_item
+                            for pt in pending:
+                                pt.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            log(f"  [Mumbai Relay Win] {w_rw['name']} via {safe_host(w_px)}")
+                            return w_bd
+                finally:
+                    for pt in pending:
+                        pt.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                return None
+
             for r in route_list:
                 cur_proxy = str(r.get("proxy") or "").strip().rstrip("/")
                 if cur_proxy and cur_proxy in self.dead_proxies:
@@ -939,6 +1194,8 @@ class AdaptiveFetcher:
                         r, eff_url, as_text, timeout_sec, eff_relay_flag, eff_msm_flag
                     )
                     if status in (200, 206):
+                        if cur_proxy:
+                            self._mark_proxy_ok(cur_proxy)
                         if not is_relay_target and self.preferred_route != r["name"]:
                             self.preferred_route = r["name"]
                             via_note = f" (via={self.last_dl_route})" if (r["kind"] == "msm_dl_proxy" and self.last_dl_route) else ""
@@ -1028,6 +1285,8 @@ class AdaptiveFetcher:
                         best_wait = max(best_wait, pe.diag.retry_delay_sec)
                     continue
                 except Exception as exc:
+                    if cur_proxy and (isinstance(exc, (asyncio.TimeoutError, TimeoutError)) or "timeout" in type(exc).__name__.lower()):
+                        self._mark_proxy_slow(cur_proxy)
                     diag = classify_exception(stage=stage, provider=provider, exc=exc, retry_count=attempt, request_id=req_id)
                     route_diags.append(f"{r['name']}:ERR[{type(exc).__name__}]")
                     last_diag = diag
@@ -1037,6 +1296,12 @@ class AdaptiveFetcher:
                         any_retryable = True
                         best_wait = max(best_wait, diag.retry_delay_sec)
                     continue
+
+            if parallel_mumbai_waves:
+                for wave in parallel_mumbai_waves:
+                    wave_win = await _run_parallel_wave(wave)
+                    if wave_win is not None:
+                        return wave_win
 
             if primary_diag is not None:
                 last_diag = primary_diag
@@ -1284,6 +1549,8 @@ async def download_hls_to_mp4(
         proxy_base=eff_proxy, relay_host=relay_host, relay_key=relay_key, msm_origin=eff_msm,
         sig_host=sig_host,
     )
+    if fetcher.proxy_bases:
+        await fetcher.probe_proxy_pool()
     log("[Step 1/4] Fetching HLS playlist...")
     media_url = url
     pl_timeout = 45 if is_relay_fetch else 30
