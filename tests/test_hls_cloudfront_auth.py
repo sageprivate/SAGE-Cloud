@@ -585,5 +585,98 @@ class TestHlsCloudFrontAuth(unittest.TestCase):
         self.assertEqual(proxy_hits["n"], 1)
 
 
+
+    # 12. Probes frozen Vercel pool (/health), auto-excludes US edge-middleware & 402 relays from SP playlists,
+    #     sends bom1-only X-MSM-Proxy-Pool, and races X-MSM-Origin + 34s sp-same-origin + video4 across all bom1 relays!
+    def test_12_frozen_vercel_pool_probe_bom1_filter_and_parallel_waves(self):
+        smu._PROBED_PROXY_META.clear()
+        b_id = "69897f0a1122334455667788"
+        s_id = "6aa518a11122334455667788"
+        v_id = "6bb619b21122334455667788"
+        master_url = f"https://spiderman.sage.run.place/g/relay-fetch?batchId={b_id}&subjectId={s_id}&videoId={v_id}"
+        pool_urls = ",".join([
+            "https://sage-root-edge-relay.vercel.app/",  # US edge-middleware -> auto-demoted!
+            "https://paused402.vercel.app/",             # HTTP 402 -> auto-dropped!
+            "https://sagex1relay.vercel.app/",
+            "https://sagex2relay.vercel.app/",
+            "https://sagex3relay.vercel.app/",
+            "https://sagex4relay.vercel.app/",
+            "https://sagex5relay.vercel.app/",
+        ])
+        good_m3u8 = "#EXTM3U\n#EXTINF:10.0,\nhttps://cdn.example.com/seg0.ts\n#EXT-X-ENDLIST\n"
+
+        seen_pool_hdr = {"val": ""}
+        seen_origin_hdrs = {}
+
+        def handler_probe_and_wave1(method, url, headers, jb):
+            if url.endswith("/health"):
+                if "sage-root-edge-relay" in url:
+                    return FakeResp(200, '{"ok":true,"runtime":"edge-middleware","region":"bom1"}', headers={"x-vercel-id": "iad1::abc-123"})
+                if "paused402" in url:
+                    return FakeResp(402, "Payment required DEPLOYMENT_DISABLED")
+                return FakeResp(200, '{"ok":true,"runtime":"edge","region":"bom1"}', headers={"x-vercel-id": "bom1::xyz-456"})
+            if "/g/relay-fetch" in url:
+                seen_pool_hdr["val"] = headers.get("X-MSM-Proxy-Pool", "")
+                return FakeResp(503, '{"error":"Upstream /api/fetch temporarily unavailable (HTTP 403 — [edge=US])"}')
+            if "sage-root-edge-relay" in url or "paused402" in url:
+                raise AssertionError(f"Non-bom1 or dead relay should NOT be hit for SP playlist: {url}")
+            if "sagex1relay.vercel.app" in url:
+                seen_origin_hdrs["sagex1"] = headers.get("X-MSM-Origin", "")
+                raise TimeoutError("Simulated stall on sagex1")
+            if "sagex2relay.vercel.app" in url:
+                seen_origin_hdrs["sagex2"] = headers.get("X-MSM-Origin", "")
+                return FakeResp(200, good_m3u8, url=url)
+            return FakeResp(504, "timeout")
+
+        http1 = RecordingHttpMock(handler_probe_and_wave1)
+        fetcher1 = smu.AdaptiveFetcher(
+            http1, {}, "",
+            proxy_base=pool_urls,
+            relay_host="spiderman.sage.run.place",
+            relay_key="rk_test",
+            msm_origin="https://spiderman.sage.run.place",
+        )
+        asyncio.run(fetcher1.probe_proxy_pool())
+        self.assertIn("https://paused402.vercel.app", fetcher1.dead_proxies)
+        self.assertIn("https://sage-root-edge-relay.vercel.app", fetcher1.non_bom1_proxies)
+        self.assertNotIn("https://sagex1relay.vercel.app", fetcher1.non_bom1_proxies)
+
+        out1 = asyncio.run(fetcher1.fetch(master_url, as_text=True, retries=1, timeout_sec=30, stage="hls_playlist"))
+        self.assertTrue(out1.startswith("#EXTM3U"))
+        # X-MSM-Proxy-Pool must contain ONLY true bom1 relays (NO sage-root-edge-relay, NO paused402)!
+        self.assertIn("https://sagex1relay.vercel.app", seen_pool_hdr["val"])
+        self.assertNotIn("sage-root-edge-relay", seen_pool_hdr["val"])
+        self.assertNotIn("paused402", seen_pool_hdr["val"])
+        # Slot 1 sent X-MSM-Origin fast-track; Slot 2 sent clean sp-mirror without X-MSM-Origin!
+        self.assertEqual(seen_origin_hdrs.get("sagex1"), "https://pw.studyparcham.in")
+        self.assertEqual(seen_origin_hdrs.get("sagex2"), "")
+        # Stalled sagex1 was demoted!
+        self.assertIn("https://sagex1relay.vercel.app", fetcher1._proxy_slow_until)
+
+        # Sub-case B: Wave 1 (sagex1..3) all fail -> Wave 2 reaches sagex4/5!
+        wave2_hits = []
+        def handler_wave2(method, url, headers, jb):
+            if "/g/relay-fetch" in url:
+                return FakeResp(503, '{"error":"US 403"}')
+            if any(f"sagex{i}relay" in url for i in (1, 2, 3)):
+                return FakeResp(504, "timeout", headers={"X-Relay-Diag": "sp-clean:timeout"})
+            if "sagex4relay" in url or "sagex5relay" in url:
+                wave2_hits.append(url)
+                return FakeResp(200, good_m3u8, url=url)
+            return FakeResp(502, "Unexpected")
+
+        http2 = RecordingHttpMock(handler_wave2)
+        fetcher2 = smu.AdaptiveFetcher(
+            http2, {}, "",
+            proxy_base=pool_urls,
+            relay_host="spiderman.sage.run.place",
+            relay_key="rk_test",
+            msm_origin="https://spiderman.sage.run.place",
+        )
+        out2 = asyncio.run(fetcher2.fetch(master_url, as_text=True, retries=1, timeout_sec=30, stage="hls_playlist"))
+        self.assertTrue(out2.startswith("#EXTM3U"))
+        self.assertTrue(len(wave2_hits) >= 1)
+        smu._PROBED_PROXY_META.clear()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
