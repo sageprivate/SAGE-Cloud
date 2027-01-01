@@ -83,32 +83,45 @@ jobs:
             echo "ffmpeg & ffprobe already available."
           fi
 
-      - name: Wake Up Media Relay (Render Cold-Start Guard)
+      - name: Audit Media Relay Pool (True bom1 vs US Edge-Middleware)
         env:
           PROXY_BASE: ${{ secrets.PROXY_BASE }}
         run: |
           if [ -n "$PROXY_BASE" ]; then
-            IFS=',' read -ra PROXY_LIST <<< "$PROXY_BASE"
-            for RAW_P in "${PROXY_LIST[@]}"; do
-              CLEAN_PROXY="$(echo "$RAW_P" | xargs)"
-              CLEAN_PROXY="${CLEAN_PROXY%/}"
-              [ -z "$CLEAN_PROXY" ] && continue
-              echo "Checking media relay: ${CLEAN_PROXY}/health"
-              OK=0
-              for i in 1 2 3; do
-                if curl -fsS --max-time 12 "${CLEAN_PROXY}/health" >/dev/null 2>&1; then
-                  echo "Media relay active ✓ (${CLEAN_PROXY})"
-                  OK=1
-                  break
-                fi
-                sleep 4
-              done
-              if [ "$OK" = "1" ]; then
-                exit 0
-              fi
-              echo "Relay unavailable/paused (${CLEAN_PROXY}) — trying next relay in pool..."
-            done
-            echo "Warning: No media relay answered /health — proceeding with fallback routes."
+            /tmp/sage-venv/bin/python - <<'PY'
+          import os, re, json, urllib.request, urllib.error, concurrent.futures
+
+          raw = os.environ.get("PROXY_BASE", "")
+          urls = []
+          for part in re.split(r"[,;\s]+", raw.strip()):
+              u = part.strip().rstrip("/")
+              if u and u.lower().startswith(("http://", "https://")) and u not in urls:
+                  urls.append(u)
+
+          def probe(u):
+              try:
+                  req = urllib.request.Request(f"{u}/health", headers={"User-Agent": "SAGE-Relay-Check/1.0"})
+                  with urllib.request.urlopen(req, timeout=8) as r:
+                      vid = r.headers.get("x-vercel-id") or ""
+                      m = re.search(r"([a-z]{3}\d)::", vid, re.I)
+                      pop = m.group(1).lower() if m else (r.headers.get("x-relay-pop") or "?")
+                      body = r.read().decode("utf-8", errors="replace")
+                      data = json.loads(body) if body.lstrip().startswith("{") else {}
+                      rt = data.get("runtime", "?")
+                      svc = data.get("service", "?")
+                      sec = data.get("secretConfigured", False)
+                      tag = " (auto-skipped for SP playlists; CDN-only)" if ("middleware" in str(rt).lower() or (pop != "bom1" and pop != "?")) else " [TRUE BOM1 ✓]"
+                      return f"  ✓ {u} -> HTTP {r.status} | pop={pop} | runtime={rt} | service={svc} | secret={sec}{tag}"
+              except urllib.error.HTTPError as he:
+                  return f"  ✗ {u} -> HTTP {he.code} ({he.reason})"
+              except Exception as ex:
+                  return f"  ✗ {u} -> ERR {type(ex).__name__}: {str(ex)[:80]}"
+
+          print(f"Auditing {len(urls)} media relay(s) in parallel...")
+          with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(urls)))) as ex:
+              for line in ex.map(probe, urls):
+                  print(line)
+          PY
           fi
 
       - name: Run Auto-Archiver + Live DVR Lock
