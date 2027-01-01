@@ -467,6 +467,7 @@ class AdaptiveFetcher:
         self.proxy_base = self.proxy_bases[0] if self.proxy_bases else ""
         self.dead_proxies: set[str] = set()
         self.non_bom1_proxies: set[str] = set()
+        self.high_quota_proxies: set[str] = set()
         self._proxy_slow_until: dict[str, float] = {}
         self._proxy_rr_cursor: int = 0
         self._apply_cached_proxy_probes()
@@ -540,8 +541,11 @@ class AdaptiveFetcher:
                 continue
             if meta.get("dead"):
                 self.dead_proxies.add(p)
-            elif not meta.get("is_bom1", True):
+                continue
+            if not meta.get("is_bom1", True):
                 self.non_bom1_proxies.add(p)
+            if meta.get("high_quota", False):
+                self.high_quota_proxies.add(p)
 
     async def probe_proxy_pool(self):
         """Probe /health across all configured relays ONCE per run (~300ms) to separate true bom1 edge relays from US edge-middleware or paused (402) relays."""
@@ -574,14 +578,17 @@ class AdaptiveFetcher:
                         except Exception:
                             info = {}
                     rt = str(info.get("runtime") or "").strip().lower()
-                    # Vercel Edge Middleware executes in caller PoP (US for GitHub Actions), NOT Mumbai bom1!
+                    # Vercel Edge Middleware (v3.0-max-quota) avoids 10GB Origin Transfer (uses 100GB pool!)
+                    # but executes in caller PoP (US for GitHub Actions), whereas api/proxy.js (v2.5) pins to bom1.
                     is_edge_mw = ("middleware" in rt)
+                    high_quota = bool(info.get("originTransferFree")) or is_edge_mw
                     pop_not_bom1 = bool(exec_pop and exec_pop != "bom1")
                     is_bom1 = (not is_edge_mw) and (not pop_not_bom1)
                     return pb, {
                         "dead": False,
                         "status": st,
                         "is_bom1": is_bom1,
+                        "high_quota": high_quota,
                         "pop": exec_pop or ("us-mw" if is_edge_mw else "bom1"),
                         "runtime": rt or "edge",
                     }
@@ -595,11 +602,10 @@ class AdaptiveFetcher:
                 _PROBED_PROXY_META[pb] = meta
         self._apply_cached_proxy_probes()
         bom_cnt = sum(1 for p in self.proxy_bases if p not in self.dead_proxies and p not in self.non_bom1_proxies)
-        non_bom = [safe_host(p) for p in self.proxy_bases if p in self.non_bom1_proxies and p not in self.dead_proxies]
+        hq_cnt = sum(1 for p in self.proxy_bases if p not in self.dead_proxies and p in self.high_quota_proxies)
         dead_cnt = sum(1 for p in self.proxy_bases if p in self.dead_proxies)
-        extra_note = f" | non-bom1 (CDN-only): {', '.join(non_bom)}" if non_bom else ""
         dead_note = f" | dead/402: {dead_cnt}" if dead_cnt else ""
-        log(f"[Relay Pool Audit] True bom1 relays: {bom_cnt}/{len(self.proxy_bases)}{extra_note}{dead_note}")
+        log(f"[Relay Pool Audit] Playlists (true bom1): {bom_cnt}/{len(self.proxy_bases)} | Heavy Segments (100GB max-quota): {hq_cnt}/{len(self.proxy_bases)}{dead_note}")
 
     def _mark_proxy_slow(self, proxy_url: str, cooldown_sec: float = 120.0):
         clean = str(proxy_url or "").strip().rstrip("/")
@@ -611,8 +617,31 @@ class AdaptiveFetcher:
         if clean:
             self._proxy_slow_until.pop(clean, None)
 
-    def _active_proxies(self, rotate: bool = False, bom1_only: bool = False) -> list[tuple[int, str]]:
+    def _active_proxies(self, rotate: bool = False, bom1_only: bool = False, prefer_high_quota: bool = False) -> list[tuple[int, str]]:
         now = time.time()
+        if prefer_high_quota:
+            hq_fast: list[tuple[int, str]] = []
+            hq_slow: list[tuple[int, str]] = []
+            std_fast: list[tuple[int, str]] = []
+            std_slow: list[tuple[int, str]] = []
+            for idx, p in enumerate(self.proxy_bases):
+                if p in self.dead_proxies:
+                    continue
+                is_slow = self._proxy_slow_until.get(p, 0.0) > now
+                if p in self.high_quota_proxies:
+                    (hq_slow if is_slow else hq_fast).append((idx, p))
+                else:
+                    (std_slow if is_slow else std_fast).append((idx, p))
+            if rotate and len(hq_fast) > 1:
+                start = self._proxy_rr_cursor % len(hq_fast)
+                self._proxy_rr_cursor += 1
+                hq_fast = hq_fast[start:] + hq_fast[:start]
+            elif rotate and not hq_fast and len(std_fast) > 1:
+                start = self._proxy_rr_cursor % len(std_fast)
+                self._proxy_rr_cursor += 1
+                std_fast = std_fast[start:] + std_fast[:start]
+            return hq_fast + std_fast + hq_slow + std_slow
+
         bom_fast: list[tuple[int, str]] = []
         bom_slow: list[tuple[int, str]] = []
         other_fast: list[tuple[int, str]] = []
@@ -629,6 +658,10 @@ class AdaptiveFetcher:
             start = self._proxy_rr_cursor % len(bom_fast)
             self._proxy_rr_cursor += 1
             bom_fast = bom_fast[start:] + bom_fast[:start]
+        elif rotate and not bom_fast and len(other_fast) > 1:
+            start = self._proxy_rr_cursor % len(other_fast)
+            self._proxy_rr_cursor += 1
+            other_fast = other_fast[start:] + other_fast[:start]
         if bom1_only:
             primary_bom = bom_fast + bom_slow
             return primary_bom if primary_bom else (other_fast + other_slow)
@@ -642,7 +675,7 @@ class AdaptiveFetcher:
                 all_r.append({"name": "chrome-tls-vc", "kind": "curl", "referer": f"{vc_orig}/", "origin": vc_orig, "proxy": "", "sec_fetch": True, "sec_fetch_site": "cross-site"})
                 all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": True, "sec_fetch_site": "cross-site"})
             all_r.append({"name": "direct-vc", "kind": "aio", "referer": f"{vc_orig}/", "origin": vc_orig, "proxy": "", "sec_fetch": True})
-            active_px = self._active_proxies(rotate=True)
+            active_px = self._active_proxies(rotate=True, prefer_high_quota=True)
             if active_px and target_host not in self.blocked_proxy_hosts:
                 for pi, pb in active_px[:3]:
                     all_r.append({
@@ -682,7 +715,7 @@ class AdaptiveFetcher:
             if msm_host and msm_host != target_host:
                 all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
 
-        active_px = self._active_proxies(rotate=True)
+        active_px = self._active_proxies(rotate=True, prefer_high_quota=True)
         if active_px and target_host not in self.blocked_proxy_hosts:
             has_edge_bridge = any(x["kind"] == "msm_dl_proxy" for x in all_r)
             px_entries = [
@@ -977,11 +1010,13 @@ class AdaptiveFetcher:
                                     "proxy": pb0,
                                     "use_sp_mirror": True,
                                     "custom_origin": "https://pw.studyparcham.in",
+                                    "sec_fetch": True,
+                                    "sec_fetch_site": "same-origin",
                                     "force_proxy": True,
                                     "require_m3u8": True,
-                                    "timeout_override": 24,
+                                    "timeout_override": 32,
                                 })
-                                # Slot 2: bom1 Relay #2 without X-MSM-Origin with 34s budget (completes sp-clean + sp-same-origin without premature 14s SocketTimeoutError!)
+                                # Slot 2: Relay #2 without X-MSM-Origin with 42s budget (completes middleware.js 11s+11s+18s chain with ZERO premature SocketTimeoutError!)
                                 pi1, pb1 = active_bom_px[min(1, len(active_bom_px) - 1)]
                                 wave1.append({
                                     "name": f"bom-same-{primary_sv[:6]}-p{pi1 + 1}",
@@ -991,9 +1026,9 @@ class AdaptiveFetcher:
                                     "use_sp_mirror": True,
                                     "force_proxy": True,
                                     "require_m3u8": True,
-                                    "timeout_override": 34,
+                                    "timeout_override": 42,
                                 })
-                                # Slot 3: bom1 Relay #3 racing /api/video4 HLS!
+                                # Slot 3: Relay #3 racing /api/video4 HLS with same-origin headers!
                                 pi2, pb2 = active_bom_px[min(2, len(active_bom_px) - 1)]
                                 wave1.append({
                                     "name": f"bom-v4-{primary_sv[:6]}-p{pi2 + 1}",
@@ -1002,9 +1037,11 @@ class AdaptiveFetcher:
                                     "proxy": pb2,
                                     "use_sp_mirror": True,
                                     "custom_origin": "https://pw.studyparcham.in",
+                                    "sec_fetch": True,
+                                    "sec_fetch_site": "same-origin",
                                     "force_proxy": True,
                                     "require_m3u8": True,
-                                    "timeout_override": 20,
+                                    "timeout_override": 26,
                                 })
                                 parallel_mumbai_waves.append(wave1)
 
@@ -1023,9 +1060,11 @@ class AdaptiveFetcher:
                                         "proxy": pb,
                                         "use_sp_mirror": True,
                                         "custom_origin": "https://pw.studyparcham.in" if wi % 2 == 0 else "",
+                                        "sec_fetch": wi % 2 == 0,
+                                        "sec_fetch_site": "same-origin",
                                         "force_proxy": True,
                                         "require_m3u8": True,
-                                        "timeout_override": 24 if wi % 2 == 0 else 32,
+                                        "timeout_override": 32 if wi % 2 == 0 else 42,
                                     })
                                 if wave2:
                                     parallel_mumbai_waves.append(wave2)
@@ -1052,7 +1091,7 @@ class AdaptiveFetcher:
                 decoded_host = extract_target_host(decoded_seg_url)
                 seg_routes: list[dict] = []
                 # 1. Direct 1-hop Authorized Mumbai Relay Pool (supports comma-separated PROXY_BASE auto-failover!)
-                for pi, pb in self._active_proxies(rotate=True)[:3]:
+                for pi, pb in self._active_proxies(rotate=True, prefer_high_quota=True)[:3]:
                     sfx = "" if pi == 0 else f"-{pi + 1}"
                     if target_host not in self.blocked_proxy_hosts:
                         seg_routes.append({"name": f"seg-proxy-orig{sfx}", "kind": "aio", "url_override": signed, "proxy": pb})
