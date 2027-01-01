@@ -50,6 +50,18 @@ def _timeout(total: float, sock_connect: float | None = None, sock_read: float |
     return total
 
 
+def merge_proxy_pools(*raws: str) -> str:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in raws:
+        for part in re.split(r"[,;\s]+", str(raw or "").strip()):
+            u = part.strip().rstrip("/")
+            if u and re.match(r"^https?://", u, re.I) and u not in seen:
+                seen.add(u)
+                out.append(u)
+    return ",".join(out)
+
+
 def parse_id_set(raw: str) -> set[str]:
     out: set[str] = set()
     for part in re.split(r"[,;\s]+", str(raw or "").strip()):
@@ -180,7 +192,7 @@ def build_chapter_job_cfg(item: dict, *, env_cfg: dict, default_proxy: str = "")
         "subject_id": s_id,
         "video_id": v_id,
         "extra_ids": extra_ids,
-        "proxy_base": str(item.get("proxyBase") or default_proxy or "").strip().rstrip("/"),
+        "proxy_base": merge_proxy_pools(default_proxy, str(item.get("proxyBase") or "")),
         "clear_keys": "",
         "start_ts": "",
         "existing_stream_url": str(item.get("existingStreamUrl") or "").strip(),
@@ -239,7 +251,7 @@ async def main():
             env_cfg["topic_id"],
         )
         all_lectures = scan.get("lectures") or []
-        default_proxy = env_cfg["proxy_base"] or str(scan.get("proxyBase") or "").strip().rstrip("/")
+        default_proxy = merge_proxy_pools(env_cfg["proxy_base"], str(scan.get("proxyBase") or ""))
         planned, skipped_backed, remaining_after = plan_chapter_queue(
             all_lectures,
             mode=env_cfg["mode"],

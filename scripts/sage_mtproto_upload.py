@@ -155,6 +155,20 @@ CF_SIG_CANON_MAP = {
 }
 CF_SIG_ORDER = ("Policy", "Signature", "Key-Pair-Id", "Expires")
 CF_COOKIE_NAMES = ("CloudFront-Policy", "CloudFront-Signature", "CloudFront-Key-Pair-Id")
+VIDCLOUD_DEFAULT_ORIGIN = os.environ.get("BACKUP_VIDCLOUD_ORIGIN", "https://vidcloud.pw").strip().rstrip("/") or "https://vidcloud.pw"
+
+
+def is_vidcloud_disguised_url(raw_url: str) -> bool:
+    s = str(raw_url or "").strip()
+    if not s:
+        return False
+    if re.search(r"\.(?:docx|pdf|jpeg)(?:\?|$)", s, re.I):
+        return True
+    try:
+        h = urlparse(s).netloc.lower()
+        return h == "de5.net" or h.endswith(".de5.net")
+    except Exception:
+        return False
 
 
 def parse_proxy_bases(raw: str) -> list[str]:
@@ -448,6 +462,7 @@ class AdaptiveFetcher:
         self.proxy_bases: list[str] = parse_proxy_bases(proxy_base)
         self.proxy_base = self.proxy_bases[0] if self.proxy_bases else ""
         self.dead_proxies: set[str] = set()
+        self._proxy_rr_cursor: int = 0
         self.relay_host = (relay_host or "").strip().lower()
         self.relay_key = (relay_key or "").strip()
         self.msm_origin = (msm_origin or "").strip().rstrip("/")
@@ -511,11 +526,46 @@ class AdaptiveFetcher:
                 pass
         self._curl_sessions.clear()
 
-    def _active_proxies(self) -> list[tuple[int, str]]:
-        return [(idx, p) for idx, p in enumerate(self.proxy_bases) if p not in self.dead_proxies]
+    def _active_proxies(self, rotate: bool = False) -> list[tuple[int, str]]:
+        live = [(idx, p) for idx, p in enumerate(self.proxy_bases) if p not in self.dead_proxies]
+        if rotate and len(live) > 1:
+            start = self._proxy_rr_cursor % len(live)
+            self._proxy_rr_cursor += 1
+            return live[start:] + live[:start]
+        return live
 
-    def _routes_for_target(self, target_host: str, is_cf_target: bool) -> list[dict]:
+    def _routes_for_target(self, target_host: str, is_cf_target: bool, is_vc_target: bool = False) -> list[dict]:
         all_r: list[dict] = []
+        if is_vc_target:
+            vc_orig = VIDCLOUD_DEFAULT_ORIGIN
+            if self._can_use_curl():
+                all_r.append({"name": "chrome-tls-vc", "kind": "curl", "referer": f"{vc_orig}/", "origin": vc_orig, "proxy": "", "sec_fetch": True, "sec_fetch_site": "cross-site"})
+                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": True, "sec_fetch_site": "cross-site"})
+            all_r.append({"name": "direct-vc", "kind": "aio", "referer": f"{vc_orig}/", "origin": vc_orig, "proxy": "", "sec_fetch": True})
+            active_px = self._active_proxies(rotate=True)
+            if active_px and target_host not in self.blocked_proxy_hosts:
+                for pi, pb in active_px[:3]:
+                    all_r.append({
+                        "name": ("authorized-proxy" if pi == 0 else f"authorized-proxy-{pi + 1}"),
+                        "kind": "aio",
+                        "referer": f"{vc_orig}/",
+                        "origin": vc_orig,
+                        "custom_origin": vc_orig,
+                        "sec_fetch": True,
+                        "proxy": pb,
+                    })
+            if self.msm_origin and self.relay_key:
+                msm_host = urlparse(self.msm_origin).netloc.lower()
+                if msm_host and msm_host != target_host:
+                    all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
+            all_r.append({"name": "direct", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
+            if self.preferred_route:
+                pref = [r for r in all_r if r["name"] == self.preferred_route]
+                rest = [r for r in all_r if r["name"] != self.preferred_route]
+                if pref:
+                    return pref + rest
+            return all_r
+
         if self._can_use_curl():
             if is_cf_target:
                 all_r.append({"name": "chrome-tls-pw", "kind": "curl", "referer": "https://www.pw.live/", "origin": "https://www.pw.live", "proxy": "", "sec_fetch": True})
@@ -532,12 +582,12 @@ class AdaptiveFetcher:
             if msm_host and msm_host != target_host:
                 all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
 
-        active_px = self._active_proxies()
+        active_px = self._active_proxies(rotate=True)
         if active_px and target_host not in self.blocked_proxy_hosts:
             has_edge_bridge = any(x["kind"] == "msm_dl_proxy" for x in all_r)
             px_entries = [
                 {"name": ("authorized-proxy" if pi == 0 else f"authorized-proxy-{pi + 1}"), "kind": "aio", "referer": "", "origin": "", "proxy": pb}
-                for pi, pb in active_px
+                for pi, pb in active_px[:4]
             ]
             if not is_cf_target and not has_edge_bridge:
                 all_r = px_entries + all_r
@@ -696,11 +746,21 @@ class AdaptiveFetcher:
             headers["Cookie"] = cookie_hdr
         if self.relay_key and (use_proxy or is_msm_relay_path or (self.relay_host and req_host == self.relay_host)):
             headers["X-MSM-Relay-Key"] = self.relay_key
+            if use_proxy and r.get("custom_origin"):
+                headers["X-MSM-Origin"] = r["custom_origin"]
+            if use_proxy and r.get("sec_fetch"):
+                headers["Sec-Fetch-Dest"] = "empty"
+                headers["Sec-Fetch-Mode"] = "cors"
+                headers["Sec-Fetch-Site"] = str(r.get("sec_fetch_site") or "cross-site")
         else:
             if r.get("referer"):
                 headers["Referer"] = r["referer"]
             if r.get("origin"):
                 headers["Origin"] = r["origin"]
+            if r.get("sec_fetch"):
+                headers["Sec-Fetch-Dest"] = "empty"
+                headers["Sec-Fetch-Mode"] = "cors"
+                headers["Sec-Fetch-Site"] = str(r.get("sec_fetch_site") or "cross-site")
 
         self.last_dl_route = ""
         eff_to = int(r.get("timeout_override") or (min(max(timeout_sec, 22), 35) if (use_proxy and as_text) else (max(timeout_sec, 45) if use_proxy else timeout_sec)))
@@ -762,7 +822,7 @@ class AdaptiveFetcher:
             if is_relay_target:
                 route_list = [{"name": "msm-relay", "kind": "aio", "proxy": ""}]
                 # Geo-Resilient Fallback: if /g/relay-fetch fails on US CF PoP, hit StudyParcham /api/fetch directly via Mumbai PROXY_BASE!
-                active_px_m = self._active_proxies()
+                active_px_m = self._active_proxies(rotate=True)
                 if as_text and is_msm_relay_path and active_px_m:
                     try:
                         q_map = parse_qs(parsed_t.query, keep_blank_values=False)
@@ -776,8 +836,11 @@ class AdaptiveFetcher:
                                 sv = (q_map.get(sk) or [""])[0].strip()
                                 if hex24.match(sv) and sv not in sub_cands:
                                     sub_cands.append(sv)
-                            for pi, pb in active_px_m:
-                                for sv in sub_cands:
+                            added_sp_fb = 0
+                            for pi, pb in active_px_m[:2]:
+                                for sv in sub_cands[:1]:
+                                    if added_sp_fb >= 2:
+                                        break
                                     sp_params = [("batchId", b_id), ("subjectId", sv), ("videoId", v_id)]
                                     if t_id:
                                         sp_params.append(("topicId", t_id))
@@ -789,15 +852,16 @@ class AdaptiveFetcher:
                                         "proxy": pb,
                                         "force_proxy": True,
                                         "require_m3u8": True,
-                                        "timeout_override": 22,
+                                        "timeout_override": 14,
                                     })
+                                    added_sp_fb += 1
                     except Exception:
                         pass
             elif is_seg_chunk:
                 decoded_host = extract_target_host(decoded_seg_url)
                 seg_routes: list[dict] = []
                 # 1. Direct 1-hop Authorized Mumbai Relay Pool (supports comma-separated PROXY_BASE auto-failover!)
-                for pi, pb in self._active_proxies():
+                for pi, pb in self._active_proxies(rotate=True)[:3]:
                     sfx = "" if pi == 0 else f"-{pi + 1}"
                     if target_host not in self.blocked_proxy_hosts:
                         seg_routes.append({"name": f"seg-proxy-orig{sfx}", "kind": "aio", "url_override": signed, "proxy": pb})
@@ -852,7 +916,7 @@ class AdaptiveFetcher:
                 else:
                     route_list = seg_routes
             else:
-                route_list = self._routes_for_target(target_host, is_cf_target)
+                route_list = self._routes_for_target(target_host, is_cf_target, is_vc_target=is_vidcloud_disguised_url(signed))
 
             any_retryable = False
             best_wait = 0.0
@@ -903,7 +967,7 @@ class AdaptiveFetcher:
                     # WITHOUT skipping non-proxy fallbacks (msm-edge-bridge / direct)!
                     low_body = raw_body_str.lower()
                     if is_ext_proxy_route and (
-                        (status == 402 and ("deployment_disabled" in low_body or "payment required" in low_body))
+                        (status == 402)
                         or (status == 403 and any(k in low_body for k in ("host not allowed", "host not permitted", "unauthorized relay")))
                     ):
                         if status == 402 or "unauthorized relay" in low_body:
@@ -994,6 +1058,8 @@ class AdaptiveFetcher:
             if not any_retryable or attempt >= eff_retries - 1:
                 break
 
+            if stage in ("hls_playlist", "hls_variant", "hls_refresh") and route_diags:
+                log(f"  [Playlist Retry {attempt + 1}/{eff_retries}] {' | '.join(route_diags)[:220]}")
             wait_s = best_wait if best_wait > 0 else compute_backoff_delay(attempt, 1.0, 20.0)
             await asyncio.sleep(wait_s)
 

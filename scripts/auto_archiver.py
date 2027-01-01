@@ -46,6 +46,18 @@ from sage_reliability import (  # noqa: E402
 SOFT_TIME_BUDGET_SEC = int(os.environ.get("SOFT_TIME_BUDGET_SEC", "2400") or "2400")
 
 
+def merge_proxy_pools(*raws: str) -> str:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in raws:
+        for part in re.split(r"[,;\s]+", str(raw or "").strip()):
+            u = part.strip().rstrip("/")
+            if u and re.match(r"^https?://", u, re.I) and u not in seen:
+                seen.add(u)
+                out.append(u)
+    return ",".join(out)
+
+
 def parse_batch_ids(raw: str) -> list[str]:
     parts = re.split(r"[\s,;]+", str(raw or "").strip())
     seen = []
@@ -250,7 +262,7 @@ def _build_job_cfg(item: dict, *, env_cfg: dict, default_proxy: str = "") -> dic
         "subject_id": s_id,
         "video_id": v_id,
         "extra_ids": extra_ids,
-        "proxy_base": item.get("proxyBase") or default_proxy,
+        "proxy_base": merge_proxy_pools(default_proxy, str(item.get("proxyBase") or "")),
         "clear_keys": str(item.get("clearKeys") or "").strip(),
         "start_ts": str(item.get("startTimeUnix") or "").strip(),
         "existing_stream_url": str(item.get("existingStreamUrl") or "").strip(),
@@ -416,7 +428,7 @@ async def main():
                 "startTimeUnix": str(item.get("startTimeUnix") or "").strip(),
                 "modeOverride": str(item.get("modeOverride") or "").strip().lower(),
                 "existingStreamUrl": str(item.get("existingStreamUrl") or "").strip(),
-                "proxyBase": item.get("proxyBase") or proxy_base,
+                "proxyBase": merge_proxy_pools(proxy_base, str(item.get("proxyBase") or "")),
                 "resumeJobId": str(rj.get("job_id") or "") if rj else "",
                 "forceReupload": ek in unblocked_force_keys,
             }
