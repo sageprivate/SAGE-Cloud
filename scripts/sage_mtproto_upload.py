@@ -90,7 +90,7 @@ except ImportError:
 
 CHUNK_SIZE = 19 * 1024 * 1024
 PART_SIZE = 512 * 1024
-MTPROTO_CONNECTIONS = max(2, min(6, int(os.environ.get("MTPROTO_CONNECTIONS", "6") or "6")))
+MTPROTO_CONNECTIONS = max(2, min(6, int(os.environ.get("MTPROTO_CONNECTIONS", "4") or "4")))
 BOT_CHUNK_CONCURRENCY = max(2, min(6, int(os.environ.get("BOT_CHUNK_CONCURRENCY", "4") or "4")))
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024
 DIRECT_RANGE_WORKERS = 6
@@ -475,6 +475,7 @@ class AdaptiveFetcher:
         self.relay_key = (relay_key or "").strip()
         self.msm_origin = (msm_origin or "").strip().rstrip("/")
         self.preferred_route = ""
+        self.preferred_family = ""
         self.throttle_level = 0
         self.pause_until = 0.0
         self.blocked_proxy_hosts: set[str] = set()
@@ -616,6 +617,24 @@ class AdaptiveFetcher:
         clean = str(proxy_url or "").strip().rstrip("/")
         if clean:
             self._proxy_slow_until.pop(clean, None)
+
+    @staticmethod
+    def _route_family(route_name: str) -> str:
+        n = str(route_name or "").strip()
+        if n.startswith("seg-proxy-orig"):
+            return "seg-proxy-orig-pool"
+        if n.startswith("seg-proxy"):
+            return "seg-proxy-pool"
+        if n.startswith("authorized-proxy"):
+            return "authorized-proxy-pool"
+        return n
+
+    @staticmethod
+    def _is_direct_zero_cost(route_name: str) -> bool:
+        return str(route_name or "").strip() in (
+            "seg-direct", "seg-origin", "seg-curl-direct", "seg-curl-clean", "seg-curl-origin",
+            "chrome-tls-pw", "chrome-tls-bare", "chrome-tls-vc", "direct", "direct-pw", "direct-vc",
+        )
 
     def _active_proxies(self, rotate: bool = False, bom1_only: bool = False, prefer_high_quota: bool = False) -> list[tuple[int, str]]:
         now = time.time()
@@ -1146,7 +1165,11 @@ class AdaptiveFetcher:
                 seg_routes.append({"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""})
                 if signed != decoded_seg_url:
                     seg_routes.append({"name": "seg-origin", "kind": "aio", "url_override": signed, "proxy": ""})
-                if self.preferred_route:
+                if self.preferred_family:
+                    pref = [x for x in seg_routes if self._route_family(x["name"]) == self.preferred_family]
+                    rest = [x for x in seg_routes if self._route_family(x["name"]) != self.preferred_family]
+                    route_list = pref + rest if pref else seg_routes
+                elif self.preferred_route:
                     pref = [x for x in seg_routes if x["name"] == self.preferred_route]
                     rest = [x for x in seg_routes if x["name"] != self.preferred_route]
                     route_list = pref + rest if pref else seg_routes
@@ -1242,10 +1265,18 @@ class AdaptiveFetcher:
                     if status in (200, 206):
                         if cur_proxy:
                             self._mark_proxy_ok(cur_proxy)
-                        if not is_relay_target and self.preferred_route != r["name"]:
-                            self.preferred_route = r["name"]
-                            via_note = f" (via={self.last_dl_route})" if (r["kind"] == "msm_dl_proxy" and self.last_dl_route) else ""
-                            log(f"  [Route Locked] Active route: {r['name']}{via_note}")
+                        if not is_relay_target:
+                            new_fam = self._route_family(r["name"])
+                            keep_existing_direct = (
+                                self._is_direct_zero_cost(self.preferred_family)
+                                and not self._is_direct_zero_cost(r["name"])
+                            )
+                            if not keep_existing_direct:
+                                self.preferred_route = r["name"]
+                                if self.preferred_family != new_fam:
+                                    self.preferred_family = new_fam
+                                    via_note = f" (via={self.last_dl_route})" if (r["kind"] == "msm_dl_proxy" and self.last_dl_route) else ""
+                                    log(f"  [Route Locked] Active route: {new_fam}{via_note}")
                         return body
 
                     eff_sig = extract_cf_sig(eff_url) or (self.sig if (not self.sig_host or target_host == self.sig_host) else {})
@@ -1279,6 +1310,7 @@ class AdaptiveFetcher:
                                 rem_px = self._active_proxies()
                                 if self.preferred_route == r["name"]:
                                     self.preferred_route = ""
+                                    self.preferred_family = ""
                                 log(
                                     f"  [Proxy Failover] Disabled proxy {safe_host(cur_proxy)} (HTTP {status}) — "
                                     f"{f'rotating to {safe_host(rem_px[0][1])}' if rem_px else 'falling back to non-proxy routes'}."
@@ -1321,6 +1353,9 @@ class AdaptiveFetcher:
                         self.throttle_level = min(2, self.throttle_level + 1)
                         self._trigger_cooldown(diag.retry_delay_sec, diag.format_line())
                     if status in (403, 429, 500, 502, 503, 504):
+                        if self._is_direct_zero_cost(r["name"]) and self.preferred_family == self._route_family(r["name"]):
+                            self.preferred_family = ""
+                            self.preferred_route = ""
                         continue
                     if status in (400, 404, 410) and is_relay_target and r is route_list[-1]:
                         break
@@ -3182,9 +3217,12 @@ async def connect_mtproto_client(
 class ParallelMTProtoPool:
     def __init__(self, client: TelegramClient, count: int = MTPROTO_CONNECTIONS):
         self.client = client
-        self.count = max(2, min(6, count))
+        is_bot_c = bool(getattr(client, "_sage_is_bot", False))
+        # Cap bot MTProto pool to 4 sockets so Bot API + MTProto never trigger FloodWait storms
+        self.count = max(2, min(4 if is_bot_c else 6, count))
         self.senders: list[MTProtoSender] = []
         self._reconnect_lock = asyncio.Lock()
+        self.chunks_competing: bool = False
 
     async def start(self):
         try:
@@ -3270,7 +3308,7 @@ class ParallelMTProtoPool:
             "flood_until": 0.0,
             "last_flood_log": 0.0,
             "next_slot": 0.0,
-            "gap_sec": 0.028 if is_bot else 0.008,
+            "gap_sec": (0.085 if (is_bot and self.chunks_competing) else (0.036 if is_bot else 0.008)),
             "clean_streak": 0,
             "flood_hits": 0,
         }
@@ -3289,8 +3327,11 @@ class ParallelMTProtoPool:
                         wait_for = pace["flood_until"] - now_m
                         reserved = False
                     else:
+                        # Cooperative Dual-Turbo pacing: yield gently while Bot API chunks share the same BOT_TOKEN,
+                        # then immediately unlock full MTProto turbo speed once chunks finish!
+                        eff_gap = max(pace["gap_sec"], 0.085) if (is_bot and self.chunks_competing) else pace["gap_sec"]
                         slot_at = max(now_m, pace["next_slot"])
-                        pace["next_slot"] = slot_at + pace["gap_sec"]
+                        pace["next_slot"] = slot_at + eff_gap
                         wait_for = slot_at - now_m
                         reserved = True
                 if reserved:
@@ -3322,10 +3363,14 @@ class ParallelMTProtoPool:
         async def _on_part_success():
             async with pace_lock:
                 pace["clean_streak"] += 1
-                # After 35 clean parts with zero FloodWait, gently speed back up toward floor
-                if pace["clean_streak"] >= 28 and pace["gap_sec"] > (0.018 if is_bot else 0.004):
+                target_floor = (0.085 if (is_bot and self.chunks_competing) else (0.026 if is_bot else 0.004))
+                # Once Bot API chunks finish, immediately step down from 85ms cooperative gap -> 36ms turbo!
+                if is_bot and not self.chunks_competing and pace["gap_sec"] > 0.045 and pace["flood_hits"] == 0:
+                    pace["gap_sec"] = 0.036
                     pace["clean_streak"] = 0
-                    pace["gap_sec"] = max(0.018 if is_bot else 0.004, pace["gap_sec"] * 0.85)
+                elif pace["clean_streak"] >= 24 and pace["gap_sec"] > target_floor:
+                    pace["clean_streak"] = 0
+                    pace["gap_sec"] = max(target_floor, pace["gap_sec"] * 0.82)
 
         async def _send_part(sender: MTProtoSender | None, part_idx: int, data: bytes):
             req = (
@@ -3388,8 +3433,8 @@ class ParallelMTProtoPool:
         active_senders = [s for s in self.senders if s.is_connected()]
         if active_senders:
             # Bot MTProto: max 6 steady workers (eliminates Bot API + MTProto FloodWait storms); User MTProto: up to 8
-            max_w = 6 if is_bot else 8
-            per_sock = 2 if len(active_senders) <= 4 else 1
+            max_w = 4 if is_bot else 8
+            per_sock = 1 if is_bot else (2 if len(active_senders) <= 4 else 1)
             worker_senders = [s for s in active_senders for _ in range(per_sock)][: min(max_w, total_parts)]
             await asyncio.gather(*(worker(s) for s in worker_senders))
         else:
@@ -3872,6 +3917,8 @@ async def run_upload_job(
                         raise PipelineError(diag)
                     await asyncio.sleep(diag.retry_delay_sec)
 
+        dual_chunks_state = {"active": False}
+
         async def _upload_full_tg_video_only(caption_stream_url: str) -> int:
             last_mt_err = None
             prefer_bot_mt = bool(bot_token) and (file_size <= 2000 * 1024 * 1024)
@@ -3900,6 +3947,8 @@ async def run_upload_job(
                             prefer_bot_mt = False
                             raise RuntimeError(f"Bot channel access missing: {ent_err}")
                         raise RuntimeError(f"Ensure Bot is Admin with Post Messages permission in FULL_VIDEO_CHANNEL_ID: {ent_err}")
+                    pool.chunks_competing = bool(dual_chunks_state["active"])
+                    dual_chunks_state["pool"] = pool
                     inp_full = await pool.upload_file(mp4_path, f"{title}.mp4", label="FullMP4")
                     cap_lines = [
                         f"🎬 **{title}**",
@@ -4006,7 +4055,10 @@ async def run_upload_job(
                     ))
                 if can_parallel_dual:
                     planned_stream_url = f"{sage_url}/v/{sage_id}.mp4" if (sage_url and sage_key) else ""
-                    log("[Dual Turbo] Running Bot API Chunks (Part A) + Full TG MTProto (Part B) IN PARALLEL...")
+                    log("[Dual Turbo] Running Bot API Chunks (Part A) + Full TG MTProto (Part B) IN PARALLEL (cooperative zero-FloodWait pacing)...")
+                    dual_chunks_state["active"] = True
+                    if shared_pool is not None:
+                        shared_pool.chunks_competing = True
                     task_a = asyncio.create_task(_run_part_a_chunks())
                     task_b = asyncio.create_task(_upload_full_tg_video_only(planned_stream_url))
                     try:
@@ -4016,6 +4068,12 @@ async def run_upload_job(
                             task_b.cancel()
                         await asyncio.gather(task_b, return_exceptions=True)
                         raise
+                    finally:
+                        dual_chunks_state["active"] = False
+                        if shared_pool is not None:
+                            shared_pool.chunks_competing = False
+                        if dual_chunks_state.get("pool") is not None:
+                            dual_chunks_state["pool"].chunks_competing = False
                     try:
                         full_msg_id = await task_b
                         report.full_msg_id = full_msg_id
