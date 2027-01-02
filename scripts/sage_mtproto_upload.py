@@ -90,12 +90,12 @@ except ImportError:
 
 CHUNK_SIZE = 19 * 1024 * 1024
 PART_SIZE = 512 * 1024
-MTPROTO_CONNECTIONS = 4
-BOT_CHUNK_CONCURRENCY = 3
+MTPROTO_CONNECTIONS = max(2, min(6, int(os.environ.get("MTPROTO_CONNECTIONS", "6") or "6")))
+BOT_CHUNK_CONCURRENCY = max(2, min(6, int(os.environ.get("BOT_CHUNK_CONCURRENCY", "4") or "4")))
 DIRECT_RANGE_SLICE = 4 * 1024 * 1024
-DIRECT_RANGE_WORKERS = 4
-HLS_BASE_WORKERS = 8
-HLS_BIG_CHUNK_WORKERS = max(2, min(8, int(os.environ.get("HLS_BIG_CHUNK_WORKERS", "6") or "6")))
+DIRECT_RANGE_WORKERS = 6
+HLS_BASE_WORKERS = max(4, min(14, int(os.environ.get("HLS_BASE_WORKERS", "12") or "12")))
+HLS_BIG_CHUNK_WORKERS = max(2, min(10, int(os.environ.get("HLS_BIG_CHUNK_WORKERS", "8") or "8")))
 SAGE_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 TLS_PROFILES = ("chrome124", "chrome120", "chrome")
 
@@ -672,8 +672,9 @@ class AdaptiveFetcher:
         if is_vc_target:
             vc_orig = VIDCLOUD_DEFAULT_ORIGIN
             if self._can_use_curl():
+                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": False})
                 all_r.append({"name": "chrome-tls-vc", "kind": "curl", "referer": f"{vc_orig}/", "origin": vc_orig, "proxy": "", "sec_fetch": True, "sec_fetch_site": "cross-site"})
-                all_r.append({"name": "chrome-tls-bare", "kind": "curl", "referer": "", "origin": "", "proxy": "", "sec_fetch": True, "sec_fetch_site": "cross-site"})
+            all_r.append({"name": "direct", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
             all_r.append({"name": "direct-vc", "kind": "aio", "referer": f"{vc_orig}/", "origin": vc_orig, "proxy": "", "sec_fetch": True})
             active_px = self._active_proxies(rotate=True, prefer_high_quota=True)
             if active_px and target_host not in self.blocked_proxy_hosts:
@@ -681,17 +682,23 @@ class AdaptiveFetcher:
                     all_r.append({
                         "name": ("authorized-proxy" if pi == 0 else f"authorized-proxy-{pi + 1}"),
                         "kind": "aio",
-                        "referer": f"{vc_orig}/",
-                        "origin": vc_orig,
-                        "custom_origin": vc_orig,
-                        "sec_fetch": True,
+                        "referer": "",
+                        "origin": "",
                         "proxy": pb,
                     })
+                all_r.append({
+                    "name": "authorized-proxy-vc",
+                    "kind": "aio",
+                    "referer": f"{vc_orig}/",
+                    "origin": vc_orig,
+                    "custom_origin": vc_orig,
+                    "sec_fetch": True,
+                    "proxy": active_px[0][1],
+                })
             if self.msm_origin and self.relay_key:
                 msm_host = urlparse(self.msm_origin).netloc.lower()
                 if msm_host and msm_host != target_host:
                     all_r.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "referer": "", "origin": "", "proxy": ""})
-            all_r.append({"name": "direct", "kind": "aio", "referer": "", "origin": "", "proxy": ""})
             if self.preferred_route:
                 pref = [r for r in all_r if r["name"] == self.preferred_route]
                 rest = [r for r in all_r if r["name"] != self.preferred_route]
@@ -1298,9 +1305,14 @@ class AdaptiveFetcher:
                     elif not is_ext_proxy_route and status in (500, 502, 503, 504, 429):
                         primary_diag = diag
 
-                    if diag.category in (ErrorCategory.SIGNED_URL_EXPIRED, ErrorCategory.MISSING_AUTH_KEY):
-                        # Only fast-fail on MissingKey / expired if no alternate route remains or if this is not a segment fallback
+                    if diag.category == ErrorCategory.MISSING_AUTH_KEY:
                         if r["name"] == "msm-relay" or not is_seg_chunk:
+                            raise PipelineError(diag)
+                    elif diag.category == ErrorCategory.SIGNED_URL_EXPIRED:
+                        # Generic 403 <Code>AccessDenied</Code> on route #1 (e.g. wrong Referer/Origin or US IP on de5.net)
+                        # MUST try remaining routes (chrome-tls-bare, direct, 7-relay pool, msm-edge-bridge) before triggering Auto-Heal!
+                        is_last_route = (r is route_list[-1])
+                        if r["name"] == "msm-relay" or sig_expired or (is_last_route and not is_seg_chunk):
                             raise PipelineError(diag)
                     if diag.retryable:
                         any_retryable = True
@@ -1765,11 +1777,15 @@ async def download_hls_to_mp4(
 
     async def try_refresh_stale_playlist(reason_err: Exception) -> bool:
         fresh_pl_url = _build_fresh_relay_url()
-        if not fresh_pl_url or state["refresh_count"] >= 3:
+        if not fresh_pl_url:
             return False
+        before_cnt = state["refresh_count"]
         async with refresh_lock:
+            # If another worker already completed a refresh while we waited for the lock, immediately reuse it!
+            if state["refresh_count"] > before_cnt and seg_url_overrides:
+                return True
             now_r = time.time()
-            if state["refresh_count"] > 0 and (now_r - state["last_refresh_at"]) < 12.0:
+            if state["refresh_count"] > 0 and (now_r - state["last_refresh_at"]) < 20.0:
                 return bool(seg_url_overrides)
             if state["refresh_count"] >= 3:
                 return False
@@ -2879,13 +2895,13 @@ async def upload_chunks_via_bot_api(
     reusable = {int(k): v for k, v in (reusable_chunks or {}).items() if 0 <= int(k) < total_chunks}
     reused_count = len(reusable)
     num_ch = len(channels)
-    eff_workers = min(max(BOT_CHUNK_CONCURRENCY, num_ch), 4, max(1, total_chunks))
-    # Telegram allows ~20 msg/min per channel. With 2-3 channels round-robin, 2.2s/channel keeps high throughput
-    # with automatic FloodWait channel failover; single-channel large uploads use polite 2.8s pacing.
+    eff_workers = min(max(BOT_CHUNK_CONCURRENCY, num_ch * 2), 6, max(1, total_chunks))
+    # Telegram allows ~20 msg/min per channel. With 2-3 channels round-robin, 1.6s/channel maximizes speed
+    # with automatic FloodWait channel failover; single-channel large uploads use polite 2.4s pacing.
     if file_size >= 1024 * 1024 and num_ch > 1:
-        per_ch_gap_sec = 2.2
+        per_ch_gap_sec = 1.6
     elif file_size >= 1024 * 1024 and total_chunks > 16:
-        per_ch_gap_sec = 2.8
+        per_ch_gap_sec = 2.4
     else:
         per_ch_gap_sec = 0.0
     log(
@@ -3254,7 +3270,7 @@ class ParallelMTProtoPool:
             "flood_until": 0.0,
             "last_flood_log": 0.0,
             "next_slot": 0.0,
-            "gap_sec": 0.045 if is_bot else 0.01,
+            "gap_sec": 0.028 if is_bot else 0.008,
             "clean_streak": 0,
             "flood_hits": 0,
         }
@@ -3307,9 +3323,9 @@ class ParallelMTProtoPool:
             async with pace_lock:
                 pace["clean_streak"] += 1
                 # After 35 clean parts with zero FloodWait, gently speed back up toward floor
-                if pace["clean_streak"] >= 35 and pace["gap_sec"] > (0.03 if is_bot else 0.005):
+                if pace["clean_streak"] >= 28 and pace["gap_sec"] > (0.018 if is_bot else 0.004):
                     pace["clean_streak"] = 0
-                    pace["gap_sec"] = max(0.03 if is_bot else 0.005, pace["gap_sec"] * 0.85)
+                    pace["gap_sec"] = max(0.018 if is_bot else 0.004, pace["gap_sec"] * 0.85)
 
         async def _send_part(sender: MTProtoSender | None, part_idx: int, data: bytes):
             req = (

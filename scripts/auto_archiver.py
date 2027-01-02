@@ -109,11 +109,14 @@ async def scan_single_batch(
                     return None
                 data = await resp.json(content_type=None)
                 if isinstance(data, dict):
+                    src_tag = str(data.get("scheduleSource") or "").strip()
+                    raw_cnt = data.get("rawScheduleCount")
+                    src_sfx = f" | src={src_tag}({raw_cnt})" if src_tag else ""
                     log(
                         f"  [Scan {idx}/{total_batches}] OK in {time.time() - t_b:.1f}s | "
                         f"Live: {len(data.get('liveLocked') or [])} | "
                         f"Backed: {int(data.get('alreadyBackedUp') or 0)} | "
-                        f"Pending: {len(data.get('pending') or [])}"
+                        f"Pending: {len(data.get('pending') or [])}{src_sfx}"
                     )
                     return data
                 return None
@@ -409,6 +412,40 @@ async def main():
 
         pending = interleave_round_robin(per_batch_pending, env_cfg["max_per_run"], priority_ext_keys=set(resumable_map.keys()))
         total_found_pending = sum(len(q) for q in per_batch_pending)
+
+        # Fallback: If incomplete D1 jobs exist for our configured batches (e.g. yesterday's interrupted lectures),
+        # fill remaining slots up to max_per_run so cron NEVER exits idle while resumable jobs sit stuck!
+        if len(pending) < env_cfg["max_per_run"] and resumable_map:
+            batch_set = set(batch_ids)
+            already_queued = {f"{x.get('batchId') or ''}:{x.get('videoId') or ''}" for x in pending}
+            resumed_added = 0
+            for ek, rj in resumable_map.items():
+                if len(pending) >= env_cfg["max_per_run"]:
+                    break
+                if ek in already_queued or ek in perm_failed_keys or ":" not in ek:
+                    continue
+                rb_id, rv_id = [p.strip() for p in ek.split(":", 1)]
+                if not rb_id or not rv_id or (batch_set and rb_id not in batch_set):
+                    continue
+                rf_qs = urlencode({"batchId": rb_id, "videoId": rv_id})
+                pending.append({
+                    "batchId": rb_id,
+                    "subjectId": "",
+                    "videoId": rv_id,
+                    "extraIds": [],
+                    "title": str(rj.get("title") or f"Resumed Lecture {rv_id[:8]}").strip(),
+                    "streamUrl": f"{env_cfg['msm_origin']}/g/relay-fetch?{rf_qs}",
+                    "clearKeys": "",
+                    "startTimeUnix": "",
+                    "modeOverride": str(rj.get("mode") or "").strip().lower(),
+                    "existingStreamUrl": "",
+                    "proxyBase": proxy_base,
+                    "resumeJobId": str(rj.get("job_id") or ""),
+                })
+                already_queued.add(ek)
+                resumed_added += 1
+            if resumed_added:
+                log(f"[Resume Queue] Added {resumed_added} incomplete D1 job(s) from configured batches to cron queue.")
 
         planned_items = []
         for idx_i, item in enumerate(pending):
