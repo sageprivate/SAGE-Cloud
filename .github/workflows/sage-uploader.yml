@@ -126,7 +126,7 @@ jobs:
 
       - name: Wake Up Media Relay (Render Cold-Start Guard)
         env:
-          PROXY_BASE: ${{ github.event.inputs.proxy_base || secrets.PROXY_BASE }}
+          PROXY_BASE: ${{ github.event.inputs.proxy_base && format('{0},{1}', secrets.PROXY_BASE, github.event.inputs.proxy_base) || secrets.PROXY_BASE }}
         run: |
           if [ -n "$PROXY_BASE" ]; then
             IFS=',' read -ra PROXY_LIST <<< "$PROXY_BASE"
@@ -172,10 +172,11 @@ jobs:
           EXT_BATCH_ID: ${{ github.event.inputs.batch_id }}
           EXT_SUBJECT_ID: ${{ github.event.inputs.subject_id }}
           EXTRA_IDS: ${{ github.event.inputs.extra_ids }}
-          PROXY_BASE: ${{ github.event.inputs.proxy_base || secrets.PROXY_BASE }}
+          PROXY_BASE: ${{ github.event.inputs.proxy_base && format('{0},{1}', secrets.PROXY_BASE, github.event.inputs.proxy_base) || secrets.PROXY_BASE }}
           CLEAR_KEYS: ${{ github.event.inputs.clear_keys }}
           MSM_CALLBACK_URL: ${{ github.event.inputs.msm_callback_url }}
           RESUME_JOB_ID: ${{ github.event.inputs.job_id }}
           FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
-          HLS_BIG_CHUNK_WORKERS: "6"
+          HLS_BIG_CHUNK_WORKERS: "8"
+          MTPROTO_CONNECTIONS: "6"
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py
