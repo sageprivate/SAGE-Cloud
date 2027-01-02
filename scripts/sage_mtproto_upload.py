@@ -830,7 +830,7 @@ class AdaptiveFetcher:
                 bridge_url,
                 headers=headers,
                 json=payload,
-                timeout=_make_timeout(max(timeout_sec, 95), sock_connect=15, sock_read=85),
+                timeout=_make_timeout(min(max(timeout_sec, 45), 60), sock_connect=10, sock_read=25),
             ) as res:
                 status = int(res.status)
                 dl_route = str(res.headers.get("X-MSM-Dl-Route") or "").strip() if hasattr(res.headers, "get") else ""
@@ -874,7 +874,7 @@ class AdaptiveFetcher:
                     signed,
                     headers=c_headers,
                     allow_redirects=True,
-                    timeout=timeout_sec,
+                    timeout=min(timeout_sec, 45),
                 )
                 status = int(c_resp.status_code)
                 c_hdrs = getattr(c_resp, "headers", {}) or {}
@@ -932,12 +932,13 @@ class AdaptiveFetcher:
                 headers["Sec-Fetch-Site"] = str(r.get("sec_fetch_site") or "cross-site")
 
         self.last_dl_route = ""
-        eff_to = int(r.get("timeout_override") or (min(max(timeout_sec, 22), 35) if (use_proxy and as_text) else (max(timeout_sec, 45) if use_proxy else timeout_sec)))
+        eff_to = int(r.get("timeout_override") or (min(max(timeout_sec, 20), 32) if (use_proxy and as_text) else (min(max(timeout_sec, 40), 55) if use_proxy else min(timeout_sec, 55))))
+        eff_read = min(eff_to, 20 if as_text else 22)
         async with self.session.get(
             req_url,
             headers=headers,
             allow_redirects=True,
-            timeout=_make_timeout(eff_to, sock_connect=12, sock_read=eff_to),
+            timeout=_make_timeout(eff_to, sock_connect=10, sock_read=eff_read),
         ) as res:
             status = int(res.status)
             if status in (200, 206):
@@ -1115,38 +1116,10 @@ class AdaptiveFetcher:
                         pass
             elif is_seg_chunk:
                 decoded_host = extract_target_host(decoded_seg_url)
+                is_vc_seg = is_vidcloud_disguised_url(decoded_seg_url)
                 seg_routes: list[dict] = []
-                # 1. Direct 1-hop Authorized Mumbai Relay Pool (supports comma-separated PROXY_BASE auto-failover!)
-                for pi, pb in self._active_proxies(rotate=True, prefer_high_quota=True)[:3]:
-                    sfx = "" if pi == 0 else f"-{pi + 1}"
-                    if target_host not in self.blocked_proxy_hosts:
-                        seg_routes.append({"name": f"seg-proxy-orig{sfx}", "kind": "aio", "url_override": signed, "proxy": pb})
-                    if decoded_seg_url != signed and decoded_host not in self.blocked_proxy_hosts:
-                        seg_routes.append({"name": f"seg-proxy{sfx}", "kind": "aio", "url_override": decoded_seg_url, "proxy": pb})
-                # 2. Real Chrome-TLS (curl_cffi) WAF-bypass routes (same-origin StudyParcham + decoded CDN)
-                if HAS_CURL_CFFI:
-                    if signed != decoded_seg_url:
-                        sp_orig = f"{parsed_t.scheme}://{parsed_t.netloc}" if parsed_t.netloc else "https://pw.studyparcham.in"
-                        seg_routes.append({
-                            "name": "seg-curl-origin",
-                            "kind": "curl",
-                            "url_override": signed,
-                            "proxy": "",
-                            "referer": f"{sp_orig}/video",
-                            "origin": "",
-                            "sec_fetch": True,
-                            "sec_fetch_site": "same-origin",
-                        })
-                    seg_routes.append({
-                        "name": "seg-curl-direct",
-                        "kind": "curl",
-                        "url_override": decoded_seg_url,
-                        "proxy": "",
-                        "referer": "https://www.pw.live/",
-                        "origin": "https://www.pw.live",
-                        "sec_fetch": True,
-                        "sec_fetch_site": "cross-site",
-                    })
+                # 1. Zero-Hop Direct CDN via Chrome-TLS (fastest 15-30 MB/s, 0 MB Vercel quota!)
+                if self._can_use_curl():
                     seg_routes.append({
                         "name": "seg-curl-clean",
                         "kind": "curl",
@@ -1156,12 +1129,33 @@ class AdaptiveFetcher:
                         "origin": "",
                         "sec_fetch": False,
                     })
-                # 3. Authorized MSM Study Edge Bridge (POST /g/dl-proxy) fallback
+                    seg_routes.append({
+                        "name": "seg-curl-direct",
+                        "kind": "curl",
+                        "url_override": decoded_seg_url,
+                        "proxy": "",
+                        "referer": f"{VIDCLOUD_DEFAULT_ORIGIN}/" if is_vc_seg else "https://www.pw.live/",
+                        "origin": VIDCLOUD_DEFAULT_ORIGIN if is_vc_seg else "https://www.pw.live",
+                        "sec_fetch": True,
+                        "sec_fetch_site": "cross-site",
+                    })
+                # 2. Direct 1-Hop High-Quota Vercel Pool -> Decoded CDN (skips slow 2-hop StudyParcham!)
+                rot_proxies = self._active_proxies(rotate=True, prefer_high_quota=True)[:3]
+                for pi, pb in rot_proxies:
+                    sfx = "" if pi == 0 else f"-{pi + 1}"
+                    if decoded_seg_url != signed and decoded_host not in self.blocked_proxy_hosts:
+                        seg_routes.append({"name": f"seg-proxy{sfx}", "kind": "aio", "url_override": decoded_seg_url, "proxy": pb})
+                # 3. 2-Hop High-Quota Vercel Pool -> StudyParcham /api/fetch?seg= (only if 1-hop CDN fails)
+                for pi, pb in rot_proxies:
+                    sfx = "" if pi == 0 else f"-{pi + 1}"
+                    if target_host not in self.blocked_proxy_hosts and decoded_host not in self.blocked_proxy_hosts:
+                        seg_routes.append({"name": f"seg-proxy-orig{sfx}", "kind": "aio", "url_override": signed, "proxy": pb})
+                # 4. Authorized MSM Study Edge Bridge (POST /g/dl-proxy) fallback
                 if self.msm_origin and self.relay_key:
                     seg_routes.append({"name": "msm-edge-bridge-orig", "kind": "msm_dl_proxy", "url_override": signed, "proxy": ""})
                     if decoded_seg_url != signed:
                         seg_routes.append({"name": "msm-edge-bridge", "kind": "msm_dl_proxy", "url_override": decoded_seg_url, "proxy": ""})
-                # 4. Direct aiohttp CDN / origin fallback
+                # 5. Direct aiohttp CDN / origin fallback
                 seg_routes.append({"name": "seg-direct", "kind": "aio", "url_override": decoded_seg_url, "proxy": ""})
                 if signed != decoded_seg_url:
                     seg_routes.append({"name": "seg-origin", "kind": "aio", "url_override": signed, "proxy": ""})
@@ -1251,6 +1245,8 @@ class AdaptiveFetcher:
                 cur_proxy = str(r.get("proxy") or "").strip().rstrip("/")
                 if cur_proxy and cur_proxy in self.dead_proxies:
                     continue
+                if cur_proxy and (extract_target_host(r.get("url_override") or signed) in self.blocked_proxy_hosts or (is_seg_chunk and decoded_host in self.blocked_proxy_hosts)):
+                    continue
                 req_id = new_request_id("fch")
                 eff_url = r.get("url_override") or signed
                 eff_host = extract_target_host(eff_url)
@@ -1318,6 +1314,8 @@ class AdaptiveFetcher:
                             continue
                         if eff_host and status == 403 and len(self._active_proxies()) <= 1:
                             self.blocked_proxy_hosts.add(eff_host)
+                            if is_seg_chunk and decoded_host:
+                                self.blocked_proxy_hosts.add(decoded_host)
 
                     diag = classify_http_error(
                         stage=stage,
@@ -1352,6 +1350,8 @@ class AdaptiveFetcher:
                     if status == 429:
                         self.throttle_level = min(2, self.throttle_level + 1)
                         self._trigger_cooldown(diag.retry_delay_sec, diag.format_line())
+                    if cur_proxy and status in (502, 503, 504, 524):
+                        self._mark_proxy_slow(cur_proxy)
                     if status in (403, 429, 500, 502, 503, 504):
                         if self._is_direct_zero_cost(r["name"]) and self.preferred_family == self._route_family(r["name"]):
                             self.preferred_family = ""
@@ -1758,11 +1758,12 @@ async def download_hls_to_mp4(
 
     is_big_chunk_mode = total <= 220 or is_dynamic_fetch_url
     active_workers = min(HLS_BIG_CHUNK_WORKERS if is_big_chunk_mode else HLS_BASE_WORKERS, total)
-    seg_timeout_sec = 90 if is_big_chunk_mode else 35
-    log_step = 15 if total <= 220 else 200
+    seg_timeout_sec = 55 if is_big_chunk_mode else 30
+    log_step = 5 if total <= 220 else 100
+    dl_t0 = time.time()
     log(
         f"[Step 2/4] Downloading ALL {total} mandatory segments (~{round(parsed['total_dur'] / 60)} min) "
-        f"@ {active_workers}x (zero silent skip, timeout={seg_timeout_sec}s)..."
+        f"@ {active_workers}x (zero silent skip, stall-cut=22s, max={seg_timeout_sec}s)..."
     )
 
     key_cache: dict[str, bytes] = {}
@@ -1977,8 +1978,9 @@ async def download_hls_to_mp4(
                 if not state["first_magic"] and len(buf) >= 12:
                     state["first_magic"] = buf[:12]
                 state["done"] += 1
-                if state["done"] % log_step == 0 or state["done"] == total:
-                    log(f"  [DL] {state['done']}/{total} ({fmt_bytes(state['bytes'])}, route={fetcher.preferred_route})")
+                if state["done"] == 1 or state["done"] % log_step == 0 or state["done"] == total:
+                    dl_spd = state["bytes"] / max(0.2, time.time() - dl_t0)
+                    log(f"  [DL] {state['done']}/{total} ({fmt_bytes(state['bytes'])} · {fmt_bytes(dl_spd)}/s, route={fetcher.preferred_family or fetcher.preferred_route})")
             except Exception as err:
                 state["failed_segs"].append((seg["idx"], err))
                 if state["fatal_error"] is None:
@@ -2662,7 +2664,7 @@ async def download_direct_to_mp4(
                     req_id = new_request_id("rng")
                     try:
                         hdrs = {"User-Agent": SAGE_USER_AGENT, "Accept": "*/*", "Range": f"bytes={cursor}-{end}"}
-                        async with session.get(url, headers=hdrs, allow_redirects=True, timeout=_make_timeout(90, sock_read=45)) as resp:
+                        async with session.get(url, headers=hdrs, allow_redirects=True, timeout=_make_timeout(60, sock_connect=10, sock_read=22)) as resp:
                             status = int(resp.status)
                             if status not in (200, 206):
                                 body_txt = (await resp.text())[:200]
