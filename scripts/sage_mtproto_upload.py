@@ -933,7 +933,7 @@ class AdaptiveFetcher:
 
         self.last_dl_route = ""
         eff_to = int(r.get("timeout_override") or (min(max(timeout_sec, 20), 32) if (use_proxy and as_text) else (min(max(timeout_sec, 40), 55) if use_proxy else min(timeout_sec, 55))))
-        eff_read = min(eff_to, 20 if as_text else 22)
+        eff_read = eff_to if (as_text and r.get("timeout_override")) else min(eff_to, 20 if as_text else 22)
         async with self.session.get(
             req_url,
             headers=headers,
