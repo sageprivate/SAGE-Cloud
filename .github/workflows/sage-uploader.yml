@@ -178,5 +178,5 @@ jobs:
           RESUME_JOB_ID: ${{ github.event.inputs.job_id }}
           FORCE_REUPLOAD: ${{ github.event.inputs.force_reupload }}
           HLS_BIG_CHUNK_WORKERS: "8"
-          MTPROTO_CONNECTIONS: "6"
+          MTPROTO_CONNECTIONS: "4"
         run: /tmp/sage-venv/bin/python -u scripts/sage_mtproto_upload.py

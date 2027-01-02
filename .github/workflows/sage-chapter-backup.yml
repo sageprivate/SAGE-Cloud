@@ -177,5 +177,5 @@ jobs:
           SOFT_TIME_BUDGET_SEC: "2700"
           INTER_LECTURE_COOLDOWN_SEC: "5"
           HLS_BIG_CHUNK_WORKERS: "8"
-          MTPROTO_CONNECTIONS: "6"
+          MTPROTO_CONNECTIONS: "4"
         run: /tmp/sage-venv/bin/python -u scripts/chapter_archiver.py
